@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- Fixed: the indicator was hidden in ship-launched vessels such as the Nomad (the game flags them as SRVs). It now hides
+  only in the ground SRVs (Scarab, Scorpion, Rhino) and shows in fighters and ship-launched vessels, telling them apart from
+  the journal's launch events.
+
 ## 0.1.0 (first public release)
 
 - The heading arrow: a 3D arrow showing which way your ship is actually moving, drawn over the game. Round (tube and cone)

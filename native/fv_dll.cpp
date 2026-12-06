@@ -71,7 +71,7 @@ void logLine(const char* fmt, ...) {
 }
 
 #ifndef FV_VERSION
-#define FV_VERSION "0.1.0"
+#define FV_VERSION "0.1.1"
 #endif
 
 // Keep the newest `keep` files matching pattern in dir (by name: they start with a timestamp), delete the rest.

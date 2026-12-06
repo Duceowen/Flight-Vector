@@ -23,7 +23,7 @@ except ImportError:
     from planet_up import PlanetUpProbe
 
 PLUGIN_NAME = "Flight Vector"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 DEFAULTS = {
     "enabled": True,
     "retrograde": True,
@@ -263,6 +263,16 @@ def _preview(seconds: float = 20.0) -> None:
 def prefs_changed(cmdr, is_beta) -> None:
     """EDMC's Settings closed: Flight Vector keeps its options in its own window (click its line in EDMC's main window)."""
     _save_prefs()
+
+
+def journal_entry(cmdr, is_beta, system, station, entry, state) -> None:
+    """Journal events from EDMC: which vehicle is being flown (the Nomad and other ship-launched vessels set the same "in SRV"
+    status flag as ground SRVs; see flight_state.py)."""
+    before = _flight.hidden_reason()
+    _flight.note_journal(entry)
+    after = _flight.hidden_reason()
+    if after != before:
+        _log(f"flight state: {after or 'flying'} (after {entry.get('event')})")
 
 
 def dashboard_entry(cmdr, is_beta, entry: dict) -> None:

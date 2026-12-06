@@ -1,9 +1,14 @@
 """When the Flight Vector arrow should show, from Elite's Status.json (EDMC's dashboard_entry).
 
-Shown only while flying a ship (or fighter) in normal space: planets and "low cruise". Hidden in supercruise, during a
-hyperspace jump, docked, landed, in an SRV, on foot, as a taxi passenger, and while a full-screen panel (galaxy or
-system map, FSS, DSS, codex, station services) is open. Until the first status arrives nothing is known, so it hides.
+Shown while flying a ship, a ship-launched fighter or a ship-launched vessel (the Nomad) in normal space: planets and
+"low cruise". Hidden in supercruise, during a hyperspace jump, docked, landed, in a ground SRV (Scarab, Scorpion, Rhino), on
+foot, as a taxi passenger, and while a full-screen panel (galaxy or system map, FSS, DSS, codex, station services) is open.
+Until the first status arrives nothing is known, so it hides.
 Bit values: Frontier's Status.json documentation (Flags, Flags2, GuiFocus).
+
+Ground SRVs and the flying ship-launched vessels both set the "in SRV" flag (journals, 2026: the Nomad, SRVType "lander01",
+launches with LaunchFighter but docks with DockSRV, its cargo is "SRV" and leaving it is a Disembark with SRV true). So the flag
+alone cannot tell them apart: the journal's launch events say which vehicle it is (note_journal).
 """
 
 from __future__ import annotations
@@ -21,6 +26,9 @@ FSD_JUMP = 1 << 30
 ON_FOOT = 1 << 0          # Flags2
 IN_TAXI = 1 << 1          # Flags2
 
+# The ground SRVs, by journal SRVType (and their localised names start "SRV "). Anything else launched is a flying vessel.
+GROUND_SRV_TYPES = frozenset({"testbuggy", "combat_multicrew_srv_01", "mev_rhino"})
+
 # GuiFocus values that cover the cockpit: 5 station services, 6 galaxy map, 7 system map, 8 orrery, 9 FSS, 10 SAA, 11 codex.
 FULL_SCREEN_FOCUS = frozenset(range(5, 12))
 
@@ -30,6 +38,35 @@ class FlightState:
         self.flags: Optional[int] = None
         self.flags2 = 0
         self.gui_focus = 0
+        # The vehicle being driven or flown, from the journal: "ship", "ground-srv", "flying-vessel" (a fighter or a ship-launched
+        # vessel), or "" when not known yet (EDMC started while already out in a vehicle).
+        self.vehicle = ""
+
+    def note_journal(self, entry: Dict[str, Any]) -> None:
+        """A journal event from EDMC (journal_entry): keeps track of which vehicle the player is in."""
+        if not isinstance(entry, dict):
+            return
+        event = entry.get("event")
+        if event == "LaunchSRV":
+            if entry.get("PlayerControlled", True) is False:
+                return
+            kind = str(entry.get("SRVType") or "").lower()
+            shown = str(entry.get("SRVType_Localised") or "")
+            ground = kind in GROUND_SRV_TYPES or shown.startswith("SRV ")
+            self.vehicle = "ground-srv" if ground else "flying-vessel"
+        elif event == "LaunchFighter":
+            if entry.get("PlayerControlled", True) is False:
+                return
+            self.vehicle = "flying-vessel"
+        elif event in ("DockSRV", "DockFighter", "SRVDestroyed", "FighterDestroyed", "LoadGame", "Died", "Resurrect"):
+            self.vehicle = "ship"
+        elif event == "Embark":
+            # Back aboard from on foot: into the ship, or into the vehicle left on the ground (SRV true; which one is unchanged).
+            if not entry.get("SRV") and not entry.get("Taxi") and not entry.get("Multicrew"):
+                self.vehicle = "ship"
+        elif event == "VehicleSwitch":
+            to = str(entry.get("To") or "").lower()
+            self.vehicle = "ship" if to == "mothership" else "flying-vessel" if to == "fighter" else self.vehicle
 
     def update(self, entry: Dict[str, Any]) -> None:
         if not isinstance(entry, dict):
@@ -55,13 +92,13 @@ class FlightState:
             return "docked"
         if f & LANDED:
             return "landed"
-        if f & IN_SRV:
+        if f & IN_SRV and self.vehicle != "flying-vessel":
             return "in-srv"
         if self.flags2 & ON_FOOT:
             return "on-foot"
         if self.flags2 & IN_TAXI:
             return "in-taxi"
-        if not (f & (IN_MAIN_SHIP | IN_FIGHTER)):
+        if not (f & (IN_MAIN_SHIP | IN_FIGHTER)) and not (f & IN_SRV and self.vehicle == "flying-vessel"):
             return "not-flying"
         if self.gui_focus in FULL_SCREEN_FOCUS:
             return "full-screen-panel"

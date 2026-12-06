@@ -46,5 +46,41 @@ class FlightStateTests(unittest.TestCase):
         self.assertTrue(s.visible)
 
 
+class VehicleTests(unittest.TestCase):
+    """From real journals: the Nomad launches with LaunchFighter, docks with DockSRV (SRVType lander01) and sets "in SRV"."""
+
+    def test_nomad_shows_although_flagged_as_srv(self):
+        s = state(fs.IN_SRV)
+        self.assertEqual(s.hidden_reason(), "in-srv")          # nothing known yet: as before
+        s.note_journal({"event": "LaunchFighter", "Loadout": "galactic", "ID": 49, "PlayerControlled": True})
+        self.assertTrue(s.visible)
+        s.note_journal({"event": "Disembark", "SRV": True})     # out on foot and back in
+        s.note_journal({"event": "Embark", "SRV": True})
+        self.assertTrue(s.visible)
+        s.note_journal({"event": "DockSRV", "SRVType": "lander01", "SRVType_Localised": "Nomad", "ID": 49})
+        self.assertEqual(s.hidden_reason(), "in-srv")
+
+    def test_fighters_show(self):
+        s = state(fs.IN_FIGHTER)
+        s.note_journal({"event": "LaunchFighter", "Loadout": "one", "ID": 3, "PlayerControlled": True})
+        self.assertTrue(s.visible)
+
+    def test_ground_srvs_hide(self):
+        for kind, shown in (("testbuggy", "SRV Scarab"), ("combat_multicrew_srv_01", "SRV Scorpion"), ("mev_rhino", "SRV Rhino")):
+            s = state(fs.IN_SRV)
+            s.note_journal({"event": "LaunchSRV", "SRVType": kind, "SRVType_Localised": shown, "PlayerControlled": True})
+            self.assertEqual(s.hidden_reason(), "in-srv", kind)
+
+    def test_other_launched_vessels_show(self):
+        s = state(fs.IN_SRV)
+        s.note_journal({"event": "LaunchSRV", "SRVType": "lander01", "SRVType_Localised": "Nomad", "PlayerControlled": True})
+        self.assertTrue(s.visible)
+
+    def test_a_crew_launch_changes_nothing(self):
+        s = state(fs.IN_SRV)
+        s.note_journal({"event": "LaunchFighter", "Loadout": "one", "ID": 3, "PlayerControlled": False})
+        self.assertEqual(s.hidden_reason(), "in-srv")
+
+
 if __name__ == "__main__":
     unittest.main()
