@@ -1,0 +1,1052 @@
+// Flight Vector exporter: a d3d11 proxy that sits in a chain (ED-UP -> this -> EDHM or the system d3d11.dll),
+// reads the data the game hands to D3D11, and publishes the same EIV1 frame (version 2) ED-UP's patched exporter did, so the EDMC
+// plugin draws the arrow, its colours and the hologram lock from it with no ED-UP code at all:
+//   * the camera and the velocity from the scene constants' rows 270..275 (fv::readCamera, fv::Velocity: row 275's eye over 0.5 s);
+//   * the ship's rotation from the instance pool (fv::pickShip: the quaternion the ship's rigid parts near the eye share).
+// It changes nothing the game draws. [publish] enabled = 0 in flight_vector.ini makes it a pure probe again.
+//
+// LOADING. ED-UP's advanced.real_dll names this file (d3d11_flightvector.dll); ED-UP loads it after its own start-up and takes
+// D3D11CreateDevice / D3D11CreateDeviceAndSwapChain from it, every other export from the system d3d11.dll (d3d11_proxy.cpp
+// resolveProcsChained). Those two calls forward to flight_vector.ini's [chain] next_dll (EDHM's renamed d3d11_edhm.dll here), or to
+// the system d3d11.dll when it is empty. Without ED-UP it can be the game's d3d11.dll itself; then the game takes those two exports
+// from it and nothing else (the probe build exports only those two).
+//
+// WHAT IT WATCHES (MinHook detours on the system d3d11.dll's own code for Map, Unmap, UpdateSubresource, CopyResource and
+// CopySubresourceRegion, found through throwaway devices; see installSystemHooks for why not the chain's context). It calls the original
+// every time, changes no argument and no result, and reads only:
+//   * constant buffers big enough to hold rows 270..275: at Unmap or UpdateSubresource, the 96 bytes of those rows (fv_core.h);
+//   * the instance pool (a dynamic structured buffer of 336-byte records): at Unmap, the records nearest the camera's eye, to find
+//     the ship's own parts and so its rotation.
+// Reads go through SEH guards. All of it is logged under flight_vector_logs beside this DLL.
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d3d11.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "fv_core.h"
+#include "third_party/minhook/include/MinHook.h"
+
+#ifdef _MSC_VER
+#define FV_TRY __try
+#define FV_EXCEPT __except (EXCEPTION_EXECUTE_HANDLER)
+#else   // the mingw syntax check has no SEH; the MSVC build is the one that runs
+#define FV_TRY if (true)
+#define FV_EXCEPT else
+#endif
+
+namespace {
+
+HMODULE g_self = nullptr;
+std::wstring g_dir;
+
+// ---- log --------------------------------------------------------------------------------------------------------------------------
+
+CRITICAL_SECTION g_logLock;
+FILE* g_log = nullptr;
+
+void logLine(const char* fmt, ...) {
+    if (!g_log) return;
+    char buf[2048];
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int n = std::snprintf(buf, sizeof(buf), "[%02u:%02u:%02u.%03u] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(buf + n, sizeof(buf) - n, fmt, ap);
+    va_end(ap);
+    EnterCriticalSection(&g_logLock);
+    std::fputs(buf, g_log);
+    std::fputc('\n', g_log);
+    std::fflush(g_log);
+    LeaveCriticalSection(&g_logLock);
+}
+
+#ifndef FV_VERSION
+#define FV_VERSION "0.1.0"
+#endif
+
+// Keep the newest `keep` files matching pattern in dir (by name: they start with a timestamp), delete the rest.
+void pruneLogs(const std::wstring& dir, const wchar_t* pattern, size_t keep) {
+    std::vector<std::wstring> names;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\" + pattern).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if (names.size() <= keep) return;
+    std::sort(names.begin(), names.end());
+    for (size_t i = 0; i + keep < names.size(); ++i) DeleteFileW((dir + L"\\" + names[i]).c_str());
+}
+
+void openLog() {
+    const std::wstring dir = g_dir + L"\\flight_vector_logs";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    pruneLogs(dir, L"fv_2*.log", 9);          // this session's makes ten
+    pruneLogs(dir, L"fv_trace_*.csv", 2);
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t path[MAX_PATH];
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\fv_%04u%02u%02u_%02u%02u%02u_%lu.log", dir.c_str(), st.wYear, st.wMonth, st.wDay,
+                 st.wHour, st.wMinute, st.wSecond, GetCurrentProcessId());
+    g_log = _wfopen(path, L"wb");
+}
+
+// The flight trace (flight_vector_logs\fv_trace_*.csv): one row per published camera sample ("C") and per accepted pool frame ("P")
+// while flying faster than 30 m/s, up to 30000 rows a session, for working out offline what the camera does against the ship.
+FILE* g_trace = nullptr;
+uint64_t g_traceRows = 0;
+void openTrace() {
+    const std::wstring dir = g_dir + L"\\flight_vector_logs";
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t path[MAX_PATH];
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\fv_trace_%04u%02u%02u_%02u%02u%02u_%lu.csv", dir.c_str(), st.wYear, st.wMonth, st.wDay,
+                 st.wHour, st.wMinute, st.wSecond, GetCurrentProcessId());
+    g_trace = _wfopen(path, L"wb");
+    if (g_trace)
+        std::fputs("kind,t,fx,fy,fz,ux,uy,uz,qx,qy,qz,qw,members,nearest,pick,swing,speed,pool_age_ms\n", g_trace);
+}
+
+double nowSeconds() {
+    static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    return static_cast<double>(t.QuadPart) / static_cast<double>(freq.QuadPart);
+}
+
+// ---- config and the next module ---------------------------------------------------------------------------------------------------
+
+struct Config {
+    std::wstring nextDll;
+    bool publish = true;              // [publish] enabled: write the EIV1 frame the EDMC plugin reads
+    bool useCentre = false;           // [probe] use_turning_centre: velocity from the fitted turning centre (experimental, off)
+    double scanSeconds = 2.0;
+    float maxDistance = 40.0f;        // [probe] max_distance: how far from the eye the ship's parts are looked for
+    double maxSwing = 30.0;           // [probe] max_swing: a group that puts the camera further than this from its usual place is not the ship
+    double maxSwingStep = 3.0;        // [probe] max_swing_step: a group that moves the camera's swing more than this in a frame is not taken
+    bool trace = false;               // [probe] trace: write fv_trace_*.csv (a per-frame record for troubleshooting; off by default)
+} g_cfg;
+
+using CreateDeviceFn = decltype(&D3D11CreateDevice);
+using CreateDeviceAndSwapChainFn = decltype(&D3D11CreateDeviceAndSwapChain);
+CreateDeviceFn g_nextCreateDevice = nullptr;
+CreateDeviceAndSwapChainFn g_nextCreateDeviceAndSwapChain = nullptr;
+
+void readConfig() {
+    const std::wstring ini = g_dir + L"\\flight_vector.ini";
+    wchar_t v[MAX_PATH] = {};
+    GetPrivateProfileStringW(L"chain", L"next_dll", L"", v, MAX_PATH, ini.c_str());
+    g_cfg.nextDll = v;
+    g_cfg.publish = GetPrivateProfileIntW(L"publish", L"enabled", 1, ini.c_str()) != 0;
+    g_cfg.useCentre = GetPrivateProfileIntW(L"probe", L"use_turning_centre", 0, ini.c_str()) != 0;
+    GetPrivateProfileStringW(L"probe", L"scan_seconds", L"2", v, MAX_PATH, ini.c_str());
+    g_cfg.scanSeconds = _wtof(v) > 0.2 ? _wtof(v) : 2.0;
+    GetPrivateProfileStringW(L"probe", L"max_distance", L"40", v, MAX_PATH, ini.c_str());
+    g_cfg.maxDistance = _wtof(v) > 0.1 ? static_cast<float>(_wtof(v)) : 40.0f;
+    GetPrivateProfileStringW(L"probe", L"max_swing", L"30", v, MAX_PATH, ini.c_str());
+    g_cfg.maxSwing = _wtof(v) > 1.0 ? _wtof(v) : 30.0;
+    GetPrivateProfileStringW(L"probe", L"max_swing_step", L"3", v, MAX_PATH, ini.c_str());
+    g_cfg.maxSwingStep = _wtof(v) > 0.2 ? _wtof(v) : 3.0;
+    g_cfg.trace = GetPrivateProfileIntW(L"probe", L"trace", 0, ini.c_str()) != 0;
+}
+
+bool samePath(const std::wstring& a, const std::wstring& b) {
+    wchar_t fa[MAX_PATH], fb[MAX_PATH];
+    if (!GetFullPathNameW(a.c_str(), MAX_PATH, fa, nullptr) || !GetFullPathNameW(b.c_str(), MAX_PATH, fb, nullptr)) return false;
+    return _wcsicmp(fa, fb) == 0;
+}
+
+void loadNext() {
+    std::wstring path;
+    if (!g_cfg.nextDll.empty()) {
+        path = g_cfg.nextDll;
+        if (path.find(L':') == std::wstring::npos && path.find(L'\\') == std::wstring::npos) path = g_dir + L"\\" + path;
+    } else {
+        wchar_t sys[MAX_PATH];
+        GetSystemDirectoryW(sys, MAX_PATH);
+        path = std::wstring(sys) + L"\\d3d11.dll";
+    }
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(g_self, self, MAX_PATH);
+    // Never ourselves, and never the game folder's d3d11.dll (ED-UP, which loaded us: the chain would loop).
+    if (samePath(path, self) || samePath(path, g_dir + L"\\d3d11.dll")) {
+        logLine("chain: next_dll %S would loop (it is this DLL or the game's d3d11.dll); using the system d3d11.dll", path.c_str());
+        wchar_t sys[MAX_PATH];
+        GetSystemDirectoryW(sys, MAX_PATH);
+        path = std::wstring(sys) + L"\\d3d11.dll";
+    }
+    HMODULE next = LoadLibraryW(path.c_str());
+    if (!next) {
+        logLine("chain: could not load %S (error %lu); using the system d3d11.dll", path.c_str(), GetLastError());
+        wchar_t sys[MAX_PATH];
+        GetSystemDirectoryW(sys, MAX_PATH);
+        path = std::wstring(sys) + L"\\d3d11.dll";
+        next = LoadLibraryW(path.c_str());
+    }
+    if (next) {
+        g_nextCreateDevice = reinterpret_cast<CreateDeviceFn>(GetProcAddress(next, "D3D11CreateDevice"));
+        g_nextCreateDeviceAndSwapChain = reinterpret_cast<CreateDeviceAndSwapChainFn>(GetProcAddress(next, "D3D11CreateDeviceAndSwapChain"));
+    }
+    logLine("chain: next %S: CreateDevice=%s CreateDeviceAndSwapChain=%s", path.c_str(), g_nextCreateDevice ? "yes" : "NO",
+            g_nextCreateDeviceAndSwapChain ? "yes" : "NO");
+}
+
+INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
+CRITICAL_SECTION g_probeLock;
+CRITICAL_SECTION g_hookLock;
+
+BOOL CALLBACK initOnce(PINIT_ONCE, PVOID, PVOID*) {
+    InitializeCriticalSection(&g_logLock);
+    InitializeCriticalSection(&g_probeLock);
+    InitializeCriticalSection(&g_hookLock);
+    readConfig();
+    openLog();
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    logLine("Flight Vector %s started in %S (dir %S); publish=%s; ship parts looked for within %.1f m of the eye", FV_VERSION,
+            exe, g_dir.c_str(), g_cfg.publish ? "on" : "off", g_cfg.maxDistance);
+    loadNext();
+    return TRUE;
+}
+void ensureInit() { InitOnceExecuteOnce(&g_initOnce, initOnce, nullptr, nullptr); }
+
+// ---- resource classes ----------------------------------------------------------------------------------------------------------------
+
+enum class Kind : uint8_t { Other, Scene, Pool, Big };   // Big: any other buffer of 1 MB or more, logged only
+struct ResInfo {
+    Kind kind = Kind::Other;
+    D3D11_BUFFER_DESC desc{};
+};
+SRWLOCK g_resLock = SRWLOCK_INIT;
+std::unordered_map<const void*, ResInfo> g_res;
+double g_resClearedAt = 0;
+
+// The instance pool as the shaders read it: a shader-resource buffer the CPU writes (dynamic, or default and filled by copy),
+// megabytes long (19,456 records of 320 bytes in ED-UP's notes, about 6 MB; its own copy of the pool is 6.5 MB), structured with a
+// 320-byte stride or raw. Flown 2026-12-05, the first rule (any buffer a whole number of 320-byte records long) caught only
+// 288,000-byte dynamic VERTEX buffers and CPU-read staging copies, so vertex, index, constant and staging buffers are now left out.
+bool isPoolShaped(const D3D11_BUFFER_DESC& d) {
+    if (d.Usage == D3D11_USAGE_STAGING) return false;
+    if (d.BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER | D3D11_BIND_CONSTANT_BUFFER)) return false;
+    if (!(d.BindFlags & D3D11_BIND_SHADER_RESOURCE)) return false;
+    if (d.StructureByteStride == fv::kRecordBytes || d.StructureByteStride == fv::kPoolStride) return d.ByteWidth >= 64u * d.StructureByteStride;
+    return d.StructureByteStride == 0 && d.ByteWidth >= (1u << 20);
+}
+
+ResInfo classify(ID3D11Resource* r) {
+    {
+        AcquireSRWLockShared(&g_resLock);
+        auto it = g_res.find(r);
+        if (it != g_res.end()) { ResInfo i = it->second; ReleaseSRWLockShared(&g_resLock); return i; }
+        ReleaseSRWLockShared(&g_resLock);
+    }
+    ResInfo info;
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+    r->GetType(&dim);
+    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        static_cast<ID3D11Buffer*>(r)->GetDesc(&info.desc);
+        const D3D11_BUFFER_DESC& d = info.desc;
+        if ((d.BindFlags & D3D11_BIND_CONSTANT_BUFFER) && d.ByteWidth >= fv::kRowsEndBytes) info.kind = Kind::Scene;
+        else if (isPoolShaped(d)) info.kind = Kind::Pool;
+        else if (d.ByteWidth >= (1u << 20)) info.kind = Kind::Big;
+    }
+    AcquireSRWLockExclusive(&g_resLock);
+    const double now = nowSeconds();
+    if (now - g_resClearedAt > 30.0) { g_res.clear(); g_resClearedAt = now; }   // pointers get reused; forget now and then
+    g_res[r] = info;
+    ReleaseSRWLockExclusive(&g_resLock);
+    return info;
+}
+
+// ---- probe state (one lock for all of it) ----------------------------------------------------------------------------------------------
+
+// Maps still open, per thread: a context is used by one thread at a time, and Map and its Unmap come on the same one, so no lock.
+struct ActiveMap { ID3D11Resource* res; void* data; ResInfo info; };
+constexpr int kActiveMax = 32;
+thread_local ActiveMap t_active[kActiveMax];
+thread_local int t_activeCount = 0;
+// Pool maps are few (about one a frame) and may be unmapped on another thread than mapped them (flown 2026-12-05: 300 maps, 0
+// unmaps found through the per-thread list), so they are kept in one locked list instead.
+std::vector<ActiveMap> g_poolActive;
+std::atomic<int> g_poolCount{0};
+
+// Cheap counters for every hooked call (atomics: the hooks run on the render thread and the game's job threads at once).
+enum Counter { cMapScene, cMapPool, cUnmapScene, cUnmapPool, cUpdateScene, cUpdatePool, cCopyPoolDst, cCopyPoolSrc, cRowsBad, cRowsGood,
+               cAspectOther, cCalls, cCount };
+std::atomic<uint64_t> g_counters[cCount];
+std::atomic<int64_t> g_hookTicks{0};          // QPC ticks spent in our own code inside the hooks (not the originals)
+std::atomic<int64_t> g_nextReportTick{0};
+
+float g_wantAspect = 0;
+double g_aspectAt = 0;
+fv::Camera g_cam{};
+bool g_haveCam = false;
+double g_camAt = 0;
+float g_lastRows[24] = {};
+fv::EyeSpeed g_speed;
+
+struct BufferStats {
+    D3D11_BUFFER_DESC desc{};
+    uint64_t maps[6] = {}, unmaps = 0, updates = 0, copyDst = 0, copySrc = 0, cameras = 0, matched = 0;
+    float lastAspect = 0;
+};
+std::unordered_map<const void*, BufferStats> g_stats;
+
+// The ship's rotation, tracked from the pool (fv::pickShip): the indices of its group's records, re-read every pool write; a full scan
+// (rate-limited) when they stop agreeing. Flown 2026-12-05: the pool's record order changes as the scene does.
+struct ShipTrack {
+    const void* buffer = nullptr;
+    float lastQ[4] = {0, 0, 0, 1}, prevQ[4] = {0, 0, 0, 1};   // the last two accepted rotations, for predicting through gaps
+    double prevAt = 0;
+    bool havePrevQ = false;
+    uint64_t held = 0;                 // pool writes where no group matched the expected rotation (the last one was carried on)
+    fv::Snapshot cur{}, prev{};        // this pool frame's and the last one's: the ship's quaternion and the reference part's position
+    bool havePrev = false;
+    uint32_t refIndex = 0;             // the reference part (fv::OffsetChooser): the group's member nearest the eye when picked
+    bool refValid = false;
+    uint32_t idx[32];
+    int count = 0;
+    bool valid = false;
+    uint32_t quat[2] = {0, 0};
+    double at = 0, lastFull = 0;
+    int members = 0;
+    float nearest = 0;
+    uint64_t fast = 0, full = 0, misses = 0, jumps = 0;
+    double fullMs = 0;
+    fv::Steadiness steady;            // the camera's forward in the ship's frame against the world, for the log
+    double steadySince = 0;
+} g_ship;
+fv::NearRecord g_near[512];
+fv::Velocity g_velocity;
+fv::OffsetChooser g_offset;
+fv::CenterFit g_center;
+fv::CameraInShip g_cis;               // the camera's learned place in the ship: picks the ship's group (fv::pickShipByCamera)
+double g_cisMissSince = 0;
+uint64_t g_predictedFrames = 0;
+// The swing guard (noteSceneRows): the camera's axes in the ship's frame as last published, and what the guard did.
+float g_lastSwayF[3] = {0, 0, 1}, g_lastSwayU[3] = {0, 1, 0};
+double g_lastSwayAt = 0;
+double g_prevCamAt = 0, g_camInterval = 0.0167;
+fv::Group g_cands[16];                // the latest pool write's groups near the eye, chosen from at the camera's time
+uint32_t g_candIdx[16][32];
+int g_candCount[16] = {};
+int g_nCands = 0;
+bool g_needFull = true;               // the last camera sample chose no group: scan the whole pool at the next write
+double g_candsAt = 0;
+uint64_t g_heldFrames = 0;
+uint64_t g_guardSwing = 0, g_guardStep = 0, g_guardReplaced = 0, g_traceLines = 0;
+double g_maxSwingSeen = 0;
+double g_traceSecond = 0;
+int g_traceThisSecond = 0;
+// Detail lines for odd moments (a refused rotation, a group change): at most 10 a second and 4000 a session.
+bool traceOk(double now) {
+    if (g_traceLines >= 4000) return false;
+    if (now - g_traceSecond >= 1.0) { g_traceSecond = now; g_traceThisSecond = 0; }
+    if (g_traceThisSecond >= 10) return false;
+    ++g_traceThisSecond;
+    ++g_traceLines;
+    return true;
+}
+// The world camera only: the game also writes the same camera with the cockpit pass's projection (ED-UP's notes: near 0.025 -> 0.0675,
+// x and y scaled 1.23, the same aspect), several times a frame. Flown 2026-12-05 the two alternating shook the hologram lock, so only
+// samples with the smallest near term seen lately count, and one a frame (a new eye, or 20 ms since the last).
+float g_mainNear = 0;
+double g_mainNearAt = 0, g_lastPubAt = 0;
+float g_lastPubEye[3] = {0, 0, 0};
+uint64_t g_otherNear = 0, g_sameFrame = 0;
+
+// The shared frame (Local\ED_InertialVector_SHM, 4 KB, the EDMC plugin's telemetry.py reads it).
+HANDLE g_mapping = nullptr;
+fv::Frame* g_view = nullptr;
+uint32_t g_stable = 0;
+uint64_t g_frameNo = 0, g_published = 0;
+bool g_mapTried = false;
+
+void openShared() {
+    if (g_mapTried) return;
+    g_mapTried = true;
+    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, L"Local\\ED_InertialVector_SHM");
+    const bool existed = g_mapping && GetLastError() == ERROR_ALREADY_EXISTS;
+    if (g_mapping) g_view = static_cast<fv::Frame*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(fv::Frame)));
+    if (g_view) g_stable = existed ? (g_view->sequence + 2u) & ~1u : 0u;
+    logLine("publish: %s Local\\ED_InertialVector_SHM (%s)", g_view ? "writing to" : "COULD NOT open",
+            existed ? "it existed already: if ED-UP's own exporter still publishes, turn its diag.inertial_vector_telemetry off" : "created");
+}
+
+void publish(const fv::Frame& f) {
+    if (!g_view) return;
+    const uint32_t next = g_stable + 2u;
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_view->sequence), static_cast<LONG>(next - 1u));
+    uint8_t* d = reinterpret_cast<uint8_t*>(g_view);
+    const uint8_t* src = reinterpret_cast<const uint8_t*>(&f);
+    std::memcpy(d, src, offsetof(fv::Frame, sequence));
+    std::memcpy(d + offsetof(fv::Frame, frame), src + offsetof(fv::Frame, frame), sizeof(fv::Frame) - offsetof(fv::Frame, frame));
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_view->sequence), static_cast<LONG>(next));
+    g_stable = next;
+    ++g_published;
+}
+
+double g_lastReport = 0;
+uint64_t g_scans = 0, g_scannedRecords = 0, g_faults = 0, g_sceneSamples = 0, g_sceneRejected = 0, g_dupes = 0;
+
+void refreshAspect(double now) {
+    if (now - g_aspectAt < 2.0) return;
+    g_aspectAt = now;
+    HWND w = FindWindowW(L"FrontierDevelopmentsAppWinClass", nullptr);
+    if (!w) w = FindWindowW(nullptr, L"Elite - Dangerous (CLIENT)");
+    RECT rc;
+    if (w && GetClientRect(w, &rc) && rc.right > 0 && rc.bottom > 0)
+        g_wantAspect = static_cast<float>(rc.right) / static_cast<float>(rc.bottom);
+}
+
+void report(double now) {
+    if (now - g_lastReport < 5.0) return;
+    const double span = g_lastReport > 0 ? now - g_lastReport : 5.0;
+    g_lastReport = now;
+    uint64_t c[cCount];
+    for (int i = 0; i < cCount; ++i) c[i] = g_counters[i].exchange(0, std::memory_order_relaxed);
+    static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
+    const double hookMs = static_cast<double>(g_hookTicks.exchange(0, std::memory_order_relaxed)) * 1000.0 / static_cast<double>(freq.QuadPart);
+    logLine("5s: hooked calls=%llu, our own time in them %.1f ms (%.2f %% of the %.1f s); scene-sized constant buffers: maps=%llu unmaps=%llu "
+            "updates=%llu rows[camera,not]=%llu,%llu other-aspect=%llu; pool-shaped buffers: maps=%llu unmaps=%llu updates=%llu copies[dst,src]=%llu,%llu",
+            static_cast<unsigned long long>(c[cCalls]), hookMs, hookMs / (span * 10.0), span, static_cast<unsigned long long>(c[cMapScene]),
+            static_cast<unsigned long long>(c[cUnmapScene]), static_cast<unsigned long long>(c[cUpdateScene]), static_cast<unsigned long long>(c[cRowsGood]),
+            static_cast<unsigned long long>(c[cRowsBad]), static_cast<unsigned long long>(c[cAspectOther]), static_cast<unsigned long long>(c[cMapPool]),
+            static_cast<unsigned long long>(c[cUnmapPool]), static_cast<unsigned long long>(c[cUpdatePool]), static_cast<unsigned long long>(c[cCopyPoolDst]),
+            static_cast<unsigned long long>(c[cCopyPoolSrc]));
+    logLine("5s: scene samples=%llu rejected=%llu duplicates=%llu window-aspect=%.3f camera-only speed=%.2f m/s over %.2f s steps=%llu jumps=%llu "
+            "eye=(%.2f,%.2f,%.2f) faults=%llu", static_cast<unsigned long long>(g_sceneSamples), static_cast<unsigned long long>(g_sceneRejected),
+            static_cast<unsigned long long>(g_dupes), g_wantAspect, g_speed.speed(), g_speed.seconds, static_cast<unsigned long long>(g_speed.steps),
+            static_cast<unsigned long long>(g_speed.jumps), g_haveCam ? g_cam.eye[0] : 0.f, g_haveCam ? g_cam.eye[1] : 0.f,
+            g_haveCam ? g_cam.eye[2] : 0.f, static_cast<unsigned long long>(g_faults));
+    for (auto& kv : g_stats) {
+        BufferStats& b = kv.second;
+        const uint64_t mapsTotal = b.maps[0] + b.maps[1] + b.maps[2] + b.maps[3] + b.maps[4] + b.maps[5];
+        if (!mapsTotal && !b.updates && !b.copyDst && !b.copySrc) continue;
+        logLine("  buffer %p bytes=%u usage=%u bind=0x%X cpu=0x%X misc=0x%X stride=%u: maps[r,w,rw,discard,nooverwrite]=%llu,%llu,%llu,%llu,%llu "
+                "unmaps=%llu updates=%llu copy[dst,src]=%llu,%llu cameras=%llu aspect-matched=%llu last-aspect=%.3f", kv.first, b.desc.ByteWidth,
+                b.desc.Usage, b.desc.BindFlags, b.desc.CPUAccessFlags, b.desc.MiscFlags, b.desc.StructureByteStride,
+                static_cast<unsigned long long>(b.maps[1]), static_cast<unsigned long long>(b.maps[2]), static_cast<unsigned long long>(b.maps[3]),
+                static_cast<unsigned long long>(b.maps[4]), static_cast<unsigned long long>(b.maps[5]), static_cast<unsigned long long>(b.unmaps),
+                static_cast<unsigned long long>(b.updates), static_cast<unsigned long long>(b.copyDst), static_cast<unsigned long long>(b.copySrc),
+                static_cast<unsigned long long>(b.cameras), static_cast<unsigned long long>(b.matched), b.lastAspect);
+        b = BufferStats{b.desc};
+    }
+    float q[4];
+    fv::unpackQuat(g_ship.quat, q);
+    logLine("  ship rotation: %s quat=(%.4f,%.4f,%.4f,%.4f) members=%d nearest=%.2f m tracked=%d reads[fast,full-scans,misses,jumps]=%llu,%llu,%llu,%llu "
+            "full-scan-ms=%.2f; camera-in-ship max-deg=%.2f (other convention %.2f) while the world turned %.2f deg over %llu samples: %s; published=%llu",
+            g_ship.valid ? "found" : "NONE", q[0], q[1], q[2], q[3], g_ship.members, g_ship.nearest, g_ship.count,
+            static_cast<unsigned long long>(g_ship.fast), static_cast<unsigned long long>(g_ship.full), static_cast<unsigned long long>(g_ship.misses),
+            static_cast<unsigned long long>(g_ship.jumps), g_ship.fullMs, g_ship.steady.maxUndo, g_ship.steady.maxApply, g_ship.steady.maxWorld,
+            static_cast<unsigned long long>(g_ship.steady.samples), g_ship.steady.verdict(), static_cast<unsigned long long>(g_published));
+    logLine("  camera: world-camera near=%.4f, cockpit-pass samples skipped=%llu, repeats in a frame skipped=%llu; pool frame by offset [latest,previous]=%llu,%llu",
+            g_mainNear, static_cast<unsigned long long>(g_otherNear), static_cast<unsigned long long>(g_sameFrame),
+            static_cast<unsigned long long>(g_offset.picks[0]), static_cast<unsigned long long>(g_offset.picks[1]));
+    logLine("  turning centre (logged, %s): %s eye-from-centre[ship]=(%.2f,%.2f,%.2f) m fits=%llu rejected=%llu", g_cfg.useCentre ? "applied" : "not applied", g_center.haveR ? "known" : "not yet",
+            g_center.r[0], g_center.r[1], g_center.r[2], static_cast<unsigned long long>(g_center.fits), static_cast<unsigned long long>(g_center.rejected));
+    g_center.fits = g_center.rejected = 0;
+    g_otherNear = g_sameFrame = 0;
+    g_offset.picks[0] = g_offset.picks[1] = 0;
+    logLine("  camera's place in the ship: %s fwd=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f)", g_cis.have ? "learned" : "not yet",
+            g_cis.fwd[0], g_cis.fwd[1], g_cis.fwd[2], g_cis.up[0], g_cis.up[1], g_cis.up[2]);
+    logLine("  through gaps: frames published with the predicted rotation=%llu, with the held swing (pool not yet written for the frame)=%llu, "
+            "pool writes with no matching group=%llu; camera frame interval=%.1f ms",
+            static_cast<unsigned long long>(g_predictedFrames), static_cast<unsigned long long>(g_heldFrames),
+            static_cast<unsigned long long>(g_ship.held), g_camInterval * 1000.0);
+    g_heldFrames = 0;
+    logLine("  swing: largest published=%.1f deg; camera samples where no group kept the recent swing within %.1f deg (held instead)=%llu; "
+            "detail lines so far=%llu", g_maxSwingSeen, g_cfg.maxSwingStep, static_cast<unsigned long long>(g_guardStep),
+            static_cast<unsigned long long>(g_traceLines));
+    g_maxSwingSeen = 0;
+    g_guardSwing = g_guardStep = g_guardReplaced = 0;
+    g_predictedFrames = 0;
+    g_ship.held = 0;
+    g_ship.fast = g_ship.full = g_ship.misses = g_ship.jumps = 0;
+    g_published = 0;
+    if (now - g_ship.steadySince > 20.0) { g_ship.steady.reset(); g_ship.steadySince = now; }   // a fresh 20 s verdict window
+    g_speed.resetWindow();
+    g_scans = g_scannedRecords = g_sceneSamples = g_sceneRejected = g_dupes = 0;
+}
+
+// Guarded reads: each in its own function with no C++ objects, as MSVC's __try requires.
+bool safeCopy(void* dst, const void* src, size_t n) {
+    bool ok = false;
+    FV_TRY { std::memcpy(dst, src, n); ok = true; }
+    FV_EXCEPT { ++g_faults; }
+    return ok;
+}
+bool expectedShip(double now, float out[4]);
+
+// A constant buffer's rows 270..275 as they leave the CPU. Called under g_probeLock.
+void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
+    if (available < fv::kRowsEndBytes) return;
+    float rows[24];
+    if (!safeCopy(rows, base + fv::kRowsFirst * 16, sizeof(rows))) return;
+    fv::Camera c;
+    if (!fv::readCameraBytes(rows, c)) { ++g_sceneRejected; g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed); return; }
+    g_counters[cRowsGood].fetch_add(1, std::memory_order_relaxed);
+    BufferStats& st = g_stats[buffer];
+    ++st.cameras;
+    st.lastAspect = c.aspect();
+    const double now = nowSeconds();
+    refreshAspect(now);
+    if (g_wantAspect > 0 && std::fabs(c.aspect() - g_wantAspect) > 0.02f * g_wantAspect) {   // another view (a panel, the hologram)
+        g_counters[cAspectOther].fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    ++st.matched;
+    if (std::memcmp(rows, g_lastRows, sizeof(rows)) == 0) { ++g_dupes; return; }
+    std::memcpy(g_lastRows, rows, sizeof(rows));
+    const float nearTerm = rows[14];                                  // row 273's z
+    if (g_mainNear <= 0 || nearTerm < g_mainNear * 0.999f || now - g_mainNearAt > 2.0) g_mainNear = nearTerm;   // the smallest lately
+    if (nearTerm > g_mainNear * 1.001f) { ++g_otherNear; return; }   // the cockpit pass's projection, not the world camera
+    g_mainNearAt = now;
+    const bool sameEye = std::memcmp(c.eye, g_lastPubEye, sizeof(c.eye)) == 0;
+    if (sameEye && now - g_lastPubAt < 0.02) { ++g_sameFrame; return; }
+    std::memcpy(g_lastPubEye, c.eye, sizeof(c.eye));
+    g_lastPubAt = now;
+    g_cam = c;
+    g_haveCam = true;
+    g_camAt = now;
+    ++g_sceneSamples;
+    g_speed.note(c.eye, now);
+    // The camera's frame interval (for telling this frame's pool write from the frame before's).
+    if (g_prevCamAt > 0) {
+        const double dtc = now - g_prevCamAt;
+        if (dtc > 0.002 && dtc < 0.1) g_camInterval += 0.05 * (dtc - g_camInterval);
+    }
+    g_prevCamAt = now;
+    // Is the pool's latest rotation this frame's? Trace flown 2026-12-05: normally the pool is written 2-3 ms before the camera, but on
+    // some frames the camera comes first and the latest rotation is the frame before's (17-19 ms old). In a 350 deg/s roll that one
+    // frame put the camera 5-7 degrees off its place in the ship and back the next frame: the jitter in fast rolls.
+    const double poolAge = now - g_candsAt;
+    const double staleAfter = std::min(0.03, std::max(0.004, 0.5 * g_camInterval));
+    const bool candsFresh = g_nCands > 0 && poolAge < staleAfter;
+    const bool haveSwing = g_lastSwayAt > 0 && now - g_lastSwayAt < 0.3;   // a swing from a real (not held) frame lately
+    int pick = -1;
+    const uint32_t* q = g_ship.cur.quat;
+    uint32_t predicted[2];
+    float pq[4];
+    double dev = 0;
+    // The ship's group, chosen here with this sample's own camera (the pool's groups are kept for the camera: judged against the
+    // camera of the frame before, a fast roll put every group 5+ degrees off). With a recent swing, the group that keeps it (within
+    // max_swing_step, default 3 degrees); without one, the largest nearby group within max_swing of the usual place.
+    if (candsFresh) {
+        const int i = fv::chooseGroup(g_cands, g_nCands, g_cis, c.forward, c.up, haveSwing ? g_lastSwayF : nullptr, haveSwing ? g_lastSwayU : nullptr,
+                                      g_cfg.maxSwingStep, g_cfg.maxSwing, &dev);
+        if (i >= 0) {
+            q = g_cands[i].quat;
+            pick = 0;
+            g_ship.members = g_cands[i].members;
+            g_ship.nearest = g_cands[i].nearest;
+            // The pool's tracking follows the chosen group's records from now on.
+            g_ship.count = g_candCount[i];
+            std::memcpy(g_ship.idx, g_candIdx[i], sizeof(uint32_t) * static_cast<size_t>(g_candCount[i]));
+        }
+        if (i < 0) g_needFull = true;
+        if (i < 0 && haveSwing) {
+            ++g_guardStep;
+            if (traceOk(now)) {
+                char text[700];
+                size_t used = 0;
+                text[0] = 0;
+                for (int k = 0; k < g_nCands && k < 8 && used + 1 < sizeof(text); ++k) {
+                    float f[3], u[3];
+                    fv::CameraInShip::axesIn(g_cands[k].quat, c.forward, c.up, f, u);
+                    const double da = fv::angleDeg(f, g_lastSwayF), db = fv::angleDeg(u, g_lastSwayU);
+                    const int w = std::snprintf(text + used, sizeof(text) - used, " [m=%d d=%.1f step=%.1f]", g_cands[k].members,
+                                                g_cands[k].nearest, da > db ? da : db);
+                    if (w < 0) break;
+                    used += static_cast<size_t>(w);
+                }
+                logLine("  choose: no group keeps the recent swing within %.1f deg; holding the swing:%s", g_cfg.maxSwingStep, text);
+            }
+        }
+    }
+    // No rotation for this frame (the pool not yet written for it, trace flown 2026-12-05: 2% of frames; or no group kept the swing):
+    // the camera's swing in the ship changes smoothly, under 0.1 degree a frame, so hold the last real swing and turn the ship with the
+    // camera, for up to 0.3 s.
+    if (!candsFresh) g_needFull = g_needFull || g_nCands == 0;
+    if (pick < 0 && haveSwing) {
+        fv::shipFromCamera(c.forward, c.up, g_lastSwayF, g_lastSwayU, pq);
+        fv::packQuat(pq, predicted);
+        q = predicted;
+        pick = 3;
+        ++g_heldFrames;
+    } else if (pick < 0 && expectedShip(now, pq)) {   // no swing to hold: the rotation carried on at its last rate
+        fv::packQuat(pq, predicted);
+        q = predicted;
+        pick = 2;
+    }
+    if (pick == 0 || pick == 2) {   // a real swing: the reference for the next frames (a held one is not, or holding would never end)
+        float f[3], u[3];
+        fv::CameraInShip::axesIn(q, c.forward, c.up, f, u);
+        std::memcpy(g_lastSwayF, f, sizeof(f));
+        std::memcpy(g_lastSwayU, u, sizeof(u));
+        g_lastSwayAt = now;
+        const double sw = g_cis.swing(q, c.forward, c.up);
+        if (sw > g_maxSwingSeen) g_maxSwingSeen = sw;
+    }
+    // The velocity is the ship's centre's, not the eye's: in a fast pitch the eye swings on an arc about the centre (fv::CenterFit).
+    float track[3] = {c.eye[0], c.eye[1], c.eye[2]};
+    // The camera's place in the ship is refined from confident frames only: the paired pool frame (not a prediction) of a group of
+    // four records or more, already within 3 degrees of the usual place, so a wrong group cannot drag it.
+    if (pick == 0 && g_ship.members >= 4) g_cis.learnIfClose(q, c.forward, c.up, 3.0);
+    if (pick >= 0) {
+        g_ship.steady.note(c.forward, q);
+        if (pick == 2) ++g_predictedFrames;   // pick 3 (held swing) is counted where it is made
+        g_center.add(now, c.eye, q);
+        g_center.fit();
+        // Logged only, not applied (flown 2026-12-05): over half-second windows the fit wandered by 10 m and more from one to the
+        // next (thrust and the short turns make it ill-conditioned) and the arrow shook worse than with the eye's own velocity.
+        if (g_cfg.useCentre) g_center.center(c.eye, q, track);
+    } else {
+        g_offset.reset();
+        g_center.reset();
+    }
+    g_velocity.add(track, now);
+    if (g_cfg.publish) {
+        openShared();
+        // Speed over the half second (single frames' steps swing), direction over the last 0.12 s: a half-second direction lags a
+        // turn by a quarter second, which drew the arrow drifting while turning (flown 2026-12-05).
+        float v[3], vs[3];
+        bool haveVel = g_velocity.get(v);
+        if (haveVel && g_velocity.get(vs, nullptr, 0.12)) {
+            const float sl = std::sqrt(fv::dot3(v, v)), ss = std::sqrt(fv::dot3(vs, vs));
+            if (ss > 1e-3f) for (int i = 0; i < 3; ++i) v[i] = vs[i] / ss * sl;
+        }
+        if (g_cfg.trace && g_traceRows < 30000 && g_speed.speed() > 30.0) {
+            if (!g_trace) openTrace();
+            if (g_trace) {
+                float qq[4] = {0, 0, 0, 0};
+                if (pick >= 0) fv::unpackQuat(q, qq);
+                std::fprintf(g_trace, "C,%.4f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%d,%.2f,%d,%.2f,%.1f,%.1f\n", now, c.forward[0],
+                             c.forward[1], c.forward[2], c.up[0], c.up[1], c.up[2], qq[0], qq[1], qq[2], qq[3], g_ship.members, g_ship.nearest, pick,
+                             pick >= 0 ? g_cis.swing(q, c.forward, c.up) : -1.0, g_speed.speed(), g_ship.valid ? (now - g_ship.at) * 1000.0 : -1.0);
+                ++g_traceRows;
+            }
+        }
+        float r6[6][4];
+        std::memcpy(r6, rows, sizeof(r6));
+        publish(fv::buildFrame(r6, c, haveVel, v, pick >= 0, q, ++g_frameNo, GetTickCount64() * 1000ull));
+    }
+}
+
+unsigned strideOf(const ResInfo& info) {
+    return info.desc.StructureByteStride ? info.desc.StructureByteStride : fv::kRecordBytes;
+}
+
+bool safeCollect(const uint8_t* bytes, size_t byteCount, unsigned stride, uint32_t from, uint32_t to, const float eye[3], float maxDistance,
+                 int* count) {
+    bool ok = false;
+    FV_TRY { *count = fv::collectNear(bytes, byteCount, stride, from, to, eye, maxDistance, g_near, 512); ok = true; }
+    FV_EXCEPT { ++g_faults; }
+    return ok;
+}
+
+// The rotation the ship should have now: the last accepted one carried on at its last rate (up to 0.3 s); false when there is none.
+bool expectedShip(double now, float out[4]) {
+    if (!g_ship.valid || now - g_ship.at > 0.3) return false;
+    if (g_ship.havePrevQ && g_ship.at > g_ship.prevAt && g_ship.at - g_ship.prevAt < 0.1) {
+        double f = (now - g_ship.at) / (g_ship.at - g_ship.prevAt);
+        f = f < 0 ? 0 : (f > 10 ? 10 : f);
+        fv::predictQuat(g_ship.prevQ, g_ship.lastQ, f, out);
+    } else {
+        for (int i = 0; i < 4; ++i) out[i] = g_ship.lastQ[i];
+    }
+    return true;
+}
+
+void acceptShip(const void* buffer, const fv::ShipPick& p, const fv::NearRecord* recs, int n, double now) {
+    float qn[4];
+    fv::unpackQuat(p.quat, qn);
+    if (g_trace && g_traceRows < 30000 && g_speed.speed() > 30.0) {
+        std::fprintf(g_trace, "P,%.4f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%d,%.2f,-1,%.2f,%.1f,0\n", now, g_cam.forward[0], g_cam.forward[1],
+                     g_cam.forward[2], g_cam.up[0], g_cam.up[1], g_cam.up[2], qn[0], qn[1], qn[2], qn[3], p.members, p.nearest,
+                     g_cis.swing(p.quat, g_cam.forward, g_cam.up), g_speed.speed());
+        ++g_traceRows;
+    }
+    if (g_ship.valid) {
+        for (int i = 0; i < 4; ++i) g_ship.prevQ[i] = g_ship.lastQ[i];
+        g_ship.prevAt = g_ship.at;
+        g_ship.havePrevQ = now - g_ship.at < 0.1;
+    }
+    for (int i = 0; i < 4; ++i) g_ship.lastQ[i] = qn[i];
+    if (g_ship.valid && fv::quatAngleDeg(g_ship.quat, p.quat) > 25.0 && now - g_ship.at < 0.15) ++g_ship.jumps;
+    // The reference part: the same record as before if it is still a member, else the member nearest the eye (and the learned offset
+    // starts again).
+    const fv::NearRecord* ref = nullptr;
+    const fv::NearRecord* nearest = nullptr;
+    for (int i = 0; i < n; ++i) {
+        if (recs[i].quat[0] != p.quat[0] || recs[i].quat[1] != p.quat[1]) continue;
+        if (g_ship.refValid && recs[i].index == g_ship.refIndex) ref = &recs[i];
+        if (!nearest || recs[i].dist < nearest->dist) nearest = &recs[i];
+    }
+    if (!ref) {
+        ref = nearest;
+        g_ship.refIndex = ref ? ref->index : 0;
+        g_ship.refValid = ref != nullptr;
+        g_offset.reset();
+    }
+    g_ship.prev = g_ship.cur;
+    g_ship.havePrev = g_ship.valid && now - g_ship.at < 0.15;
+    g_ship.cur.quat[0] = p.quat[0];
+    g_ship.cur.quat[1] = p.quat[1];
+    if (ref) std::memcpy(g_ship.cur.pos, ref->pos, sizeof(ref->pos));
+    g_ship.valid = true;
+    g_ship.buffer = buffer;
+    g_ship.quat[0] = p.quat[0];
+    g_ship.quat[1] = p.quat[1];
+    g_ship.at = now;
+    g_ship.members = p.members;
+    g_ship.nearest = p.nearest;
+    g_ship.count = 0;
+    for (int i = 0; i < n && g_ship.count < 32; ++i)
+        if (recs[i].quat[0] == p.quat[0] && recs[i].quat[1] == p.quat[1]) g_ship.idx[g_ship.count++] = recs[i].index;
+}
+
+// A pool-shaped buffer's bytes as they leave the CPU (`first` the record index the bytes start at). Called under g_probeLock.
+// Keep a pool write's groups (and each one's record indices) for the camera sample that follows (noteSceneRows chooses among them).
+void keepCandidates(const fv::NearRecord* recs, int n, double now) {
+    g_nCands = fv::groupsOf(recs, n, g_cands, 16);
+    for (int k = 0; k < g_nCands; ++k) {
+        g_candCount[k] = 0;
+        for (int i = 0; i < n && g_candCount[k] < 32; ++i)
+            if (recs[i].quat[0] == g_cands[k].quat[0] && recs[i].quat[1] == g_cands[k].quat[1]) g_candIdx[k][g_candCount[k]++] = recs[i].index;
+    }
+    g_candsAt = now;
+}
+
+// A pool-shaped buffer's bytes as they leave the CPU (`first` the record index the bytes start at). Called under g_probeLock.
+void notePool(const void* buffer, const uint8_t* bytes, size_t byteCount, uint32_t first, unsigned stride) {
+    if (!g_haveCam || first != 0) return;
+    const double now = nowSeconds();
+    if (now - g_camAt > 0.25) return;                       // no current camera to compare with
+    // Fast: the records of the group the last camera sample chose, read again. Their groups are the candidates when the chosen group
+    // still holds most of its parts and the last sample could choose; otherwise a full scan.
+    if (!g_needFull && g_ship.valid && g_ship.buffer == buffer && g_ship.count >= 2) {
+        fv::NearRecord recs[32];
+        int n = 0;
+        for (int i = 0; i < g_ship.count; ++i) {
+            int got = 0;
+            const uint32_t idx = g_ship.idx[i];
+            if (safeCollect(bytes, byteCount, stride, idx, idx + 1, g_cam.eye, g_cfg.maxDistance, &got) && got == 1) recs[n++] = g_near[0];
+        }
+        const fv::ShipPick p = fv::pickShip(recs, n);
+        const bool smallGroup = g_ship.count < 4 && now - g_ship.lastFull > 0.25;   // a small group: look around now and then
+        if (p.found && p.members * 2 >= g_ship.count && !smallGroup) {
+            ++g_ship.fast;
+            acceptShip(buffer, p, recs, n, now);
+            keepCandidates(recs, n, now);
+            return;
+        }
+        ++g_ship.misses;
+    }
+    // Full: every record near the eye (the records were reshuffled, or the last sample found no group to keep its swing).
+    if (now - g_ship.lastFull < 0.012) return;
+    g_ship.lastFull = now;
+    int n = 0;
+    const double t0 = nowSeconds();
+    if (!safeCollect(bytes, byteCount, stride, 0, 0xFFFFFFFFu, g_cam.eye, g_cfg.maxDistance, &n)) return;
+    g_ship.fullMs = (nowSeconds() - t0) * 1000.0;
+    ++g_ship.full;
+    g_needFull = false;
+    keepCandidates(g_near, n, now);
+    const fv::ShipPick p = fv::pickShipByCamera(g_near, n, g_cis, g_cam.forward, g_cam.up, g_cfg.maxSwing);
+    if (p.found) {
+        acceptShip(buffer, p, g_near, n, now);
+        g_cisMissSince = 0;
+    } else {
+        ++g_ship.held;
+        if (traceOk(now)) {
+            char text[700];
+            fv::describeGroups(g_near, n, g_cis, g_cam.forward, g_cam.up, nullptr, text, sizeof(text));
+            logLine("  scan: no group within %.0f deg of the camera's usual place; %d parts within %.0f m: %s", g_cfg.maxSwing, n, g_cfg.maxDistance, text);
+        }
+        // Nothing near the eye holds the camera in its usual place for ten seconds: start again from the usual place (+z, +y).
+        if (g_cisMissSince == 0) g_cisMissSince = now;
+        else if (now - g_cisMissSince > 10.0) { g_cis = fv::CameraInShip{}; g_cisMissSince = 0; }
+    }
+}
+
+void noteBytes(ID3D11Resource* res, const ResInfo& info, const uint8_t* data, size_t bytes, uint32_t byteOffset) {
+    if (info.kind == Kind::Scene) {
+        // Most scene-sized constant buffers are not a camera: the structural test runs on a copy, outside the lock.
+        float rows[24];
+        if (byteOffset != 0 || bytes < fv::kRowsEndBytes || !safeCopy(rows, data + fv::kRowsFirst * 16, sizeof(rows))) return;
+        fv::Camera c;
+        if (!fv::readCameraBytes(rows, c)) { g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed); return; }
+    }
+    EnterCriticalSection(&g_probeLock);
+    if (info.kind == Kind::Scene && byteOffset == 0) noteSceneRows(res, data, bytes);
+    else if (info.kind == Kind::Pool && byteOffset % strideOf(info) == 0) notePool(res, data, bytes, byteOffset / strideOf(info), strideOf(info));
+    LeaveCriticalSection(&g_probeLock);
+}
+
+// ---- hooks ----------------------------------------------------------------------------------------------------------------------------
+
+using MapFn = HRESULT(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
+using UnmapFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
+using UpdateFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
+using CopyResFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, ID3D11Resource*);
+using CopyRegionFn = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Resource*, UINT, UINT, UINT, UINT, ID3D11Resource*, UINT, const D3D11_BOX*);
+
+constexpr int kSlotMap = 14, kSlotUnmap = 15, kSlotCopyRegion = 46, kSlotCopyResource = 47, kSlotUpdate = 48;
+
+void countStat(ID3D11Resource* r, const ResInfo& info, int mapType, bool unmap, bool update, bool dst, bool src) {
+    if (info.kind == Kind::Other) return;
+    const bool scene = info.kind == Kind::Scene;
+    if (info.kind == Kind::Pool) {
+    if (mapType) g_counters[scene ? cMapScene : cMapPool].fetch_add(1, std::memory_order_relaxed);
+    if (unmap) g_counters[scene ? cUnmapScene : cUnmapPool].fetch_add(1, std::memory_order_relaxed);
+    if (update) g_counters[scene ? cUpdateScene : cUpdatePool].fetch_add(1, std::memory_order_relaxed);
+    if (!scene && dst) g_counters[cCopyPoolDst].fetch_add(1, std::memory_order_relaxed);
+    if (!scene && src) g_counters[cCopyPoolSrc].fetch_add(1, std::memory_order_relaxed);
+    } else if (scene) {
+        if (mapType) g_counters[cMapScene].fetch_add(1, std::memory_order_relaxed);
+        if (unmap) g_counters[cUnmapScene].fetch_add(1, std::memory_order_relaxed);
+        if (update) g_counters[cUpdateScene].fetch_add(1, std::memory_order_relaxed);
+    }
+    if (scene) return;                                    // per-buffer detail only for the (few) pool-shaped buffers
+    EnterCriticalSection(&g_probeLock);
+    BufferStats& b = g_stats[r];
+    b.desc = info.desc;
+    if (mapType >= 1 && mapType <= 5) ++b.maps[mapType];
+    if (unmap) ++b.unmaps;
+    if (update) ++b.updates;
+    if (dst) ++b.copyDst;
+    if (src) ++b.copySrc;
+    LeaveCriticalSection(&g_probeLock);
+}
+
+int64_t ticks() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return t.QuadPart; }
+
+// Time spent in our own code, and the 5 s report from whichever hooked call comes due.
+struct Spent {
+    int64_t start = ticks();
+    ~Spent() {
+        const int64_t now = ticks();
+        g_hookTicks.fetch_add(now - start, std::memory_order_relaxed);
+        g_counters[cCalls].fetch_add(1, std::memory_order_relaxed);
+        int64_t due = g_nextReportTick.load(std::memory_order_relaxed);
+        if (now >= due && g_nextReportTick.compare_exchange_strong(due, now + 1000000)) {   // one thread claims the report
+            EnterCriticalSection(&g_probeLock);
+            report(nowSeconds());
+            LeaveCriticalSection(&g_probeLock);
+        }
+    }
+};
+
+// One detour per distinct function in the system d3d11.dll (an immediate and a deferred context, a multithreaded and a single-threaded
+// device can each have their own Map). V numbers the variant; each keeps its own trampoline to the original code.
+constexpr int kVariants = 8;
+MapFn g_map[kVariants];
+UnmapFn g_unmap[kVariants];
+UpdateFn g_update[kVariants];
+CopyResFn g_copyRes[kVariants];
+CopyRegionFn g_copyRegion[kVariants];
+
+template <int V>
+HRESULT STDMETHODCALLTYPE hookMap(ID3D11DeviceContext* self, ID3D11Resource* r, UINT sub, D3D11_MAP type, UINT flags, D3D11_MAPPED_SUBRESOURCE* out) {
+    const HRESULT hr = g_map[V](self, r, sub, type, flags, out);
+    Spent spent;
+    if (SUCCEEDED(hr) && r && out && out->pData && sub == 0 && type != D3D11_MAP_READ) {
+        const ResInfo info = classify(r);
+        if (info.kind != Kind::Other) {
+            countStat(r, info, static_cast<int>(type), false, false, false, false);
+            if (info.kind == Kind::Scene && t_activeCount < kActiveMax) t_active[t_activeCount++] = {r, out->pData, info};
+            else if (info.kind == Kind::Pool) {
+                EnterCriticalSection(&g_probeLock);
+                if (g_poolActive.size() < 64) g_poolActive.push_back({r, out->pData, info});
+                g_poolCount.store(static_cast<int>(g_poolActive.size()), std::memory_order_relaxed);
+                LeaveCriticalSection(&g_probeLock);
+            }
+        }
+    }
+    return hr;
+}
+
+template <int V>
+void STDMETHODCALLTYPE hookUnmap(ID3D11DeviceContext* self, ID3D11Resource* r, UINT sub) {
+    if (r && sub == 0 && (t_activeCount || g_poolCount.load(std::memory_order_relaxed))) {
+        Spent spent;
+        ActiveMap found{};
+        bool have = false;
+        for (int i = t_activeCount - 1; i >= 0; --i)
+            if (t_active[i].res == r) { found = t_active[i]; t_active[i] = t_active[--t_activeCount]; have = true; break; }
+        if (!have) {
+            EnterCriticalSection(&g_probeLock);
+            for (size_t i = 0; i < g_poolActive.size(); ++i)
+                if (g_poolActive[i].res == r) { found = g_poolActive[i]; g_poolActive[i] = g_poolActive.back(); g_poolActive.pop_back(); have = true; break; }
+            g_poolCount.store(static_cast<int>(g_poolActive.size()), std::memory_order_relaxed);
+            LeaveCriticalSection(&g_probeLock);
+        }
+        if (have) {
+            countStat(r, found.info, 0, true, false, false, false);
+            noteBytes(r, found.info, static_cast<const uint8_t*>(found.data), found.info.desc.ByteWidth, 0);
+        }
+    }
+    g_unmap[V](self, r, sub);
+}
+
+template <int V>
+void STDMETHODCALLTYPE hookUpdate(ID3D11DeviceContext* self, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* src, UINT rowPitch,
+                                  UINT depthPitch) {
+    if (r && src && sub == 0) {
+        Spent spent;
+        const ResInfo info = classify(r);
+        if (info.kind != Kind::Other) {
+            countStat(r, info, 0, false, true, false, false);
+            const uint32_t offset = box ? box->left : 0;
+            const uint32_t bytes = box ? (box->right > box->left ? box->right - box->left : 0) : info.desc.ByteWidth;
+            noteBytes(r, info, static_cast<const uint8_t*>(src), bytes, offset);
+        }
+    }
+    g_update[V](self, r, sub, box, src, rowPitch, depthPitch);
+}
+
+template <int V>
+void STDMETHODCALLTYPE hookCopyResource(ID3D11DeviceContext* self, ID3D11Resource* dst, ID3D11Resource* src) {
+    {
+        Spent spent;
+        if (dst) countStat(dst, classify(dst), 0, false, false, true, false);
+        if (src) countStat(src, classify(src), 0, false, false, false, true);
+    }
+    g_copyRes[V](self, dst, src);
+}
+
+template <int V>
+void STDMETHODCALLTYPE hookCopyRegion(ID3D11DeviceContext* self, ID3D11Resource* dst, UINT ds, UINT x, UINT y, UINT z, ID3D11Resource* src, UINT ss,
+                                      const D3D11_BOX* box) {
+    {
+        Spent spent;
+        if (dst) countStat(dst, classify(dst), 0, false, false, true, false);
+        if (src) countStat(src, classify(src), 0, false, false, false, true);
+    }
+    g_copyRegion[V](self, dst, ds, x, y, z, src, ss, box);
+}
+
+struct Detours { void* map; void* unmap; void* update; void* copyRes; void* copyRegion; };
+template <int V>
+Detours detoursFor() {
+    return {reinterpret_cast<void*>(&hookMap<V>), reinterpret_cast<void*>(&hookUnmap<V>), reinterpret_cast<void*>(&hookUpdate<V>),
+            reinterpret_cast<void*>(&hookCopyResource<V>), reinterpret_cast<void*>(&hookCopyRegion<V>)};
+}
+const Detours g_detours[kVariants] = {detoursFor<0>(), detoursFor<1>(), detoursFor<2>(), detoursFor<3>(),
+                                      detoursFor<4>(), detoursFor<5>(), detoursFor<6>(), detoursFor<7>()};
+
+// The targets already detoured (a function shared by two context kinds is detoured once).
+std::vector<void*> g_targets;
+int g_variantsUsed = 0;
+
+bool detour(void* target, void* hook, void** original, const char* what, const char* kind) {
+    for (void* t : g_targets)
+        if (t == target) return true;
+    MH_STATUS st = MH_CreateHook(target, hook, original);
+    if (st == MH_OK) st = MH_EnableHook(target);
+    logLine("hooks: %s %s at %p: %s", kind, what, target, st == MH_OK ? "detoured" : MH_StatusToString(st));
+    if (st != MH_OK) return false;
+    g_targets.push_back(target);
+    return true;
+}
+
+// The context's own function table names the system d3d11.dll's code for each method; every context of that kind runs the same code
+// whatever table (its own copy, a wrapper's) leads there, so the code is what gets the detours.
+void detourContext(ID3D11DeviceContext* ctx, const char* kind) {
+    if (!ctx || g_variantsUsed >= kVariants) return;
+    void** vt = *reinterpret_cast<void***>(ctx);
+    const int v = g_variantsUsed;
+    bool any = false;
+    bool fresh = true;
+    for (void* t : g_targets) if (t == vt[kSlotMap]) fresh = false;
+    if (!fresh) { logLine("hooks: %s context shares the functions already detoured", kind); return; }
+    any |= detour(vt[kSlotMap], g_detours[v].map, reinterpret_cast<void**>(&g_map[v]), "Map", kind);
+    any |= detour(vt[kSlotUnmap], g_detours[v].unmap, reinterpret_cast<void**>(&g_unmap[v]), "Unmap", kind);
+    any |= detour(vt[kSlotUpdate], g_detours[v].update, reinterpret_cast<void**>(&g_update[v]), "UpdateSubresource", kind);
+    any |= detour(vt[kSlotCopyResource], g_detours[v].copyRes, reinterpret_cast<void**>(&g_copyRes[v]), "CopyResource", kind);
+    any |= detour(vt[kSlotCopyRegion], g_detours[v].copyRegion, reinterpret_cast<void**>(&g_copyRegion[v]), "CopySubresourceRegion", kind);
+    if (any) ++g_variantsUsed;
+}
+
+// Behind ED-UP and EDHM the context the chain returns is not the one the game's traffic reaches, and a d3d11 context's function table
+// is a copy inside each context object (flown 2026-12-05: table at object + 8, and hooks on one context's copy saw almost nothing). So
+// the detours go on the system d3d11.dll's code itself, found through throwaway devices made directly from the system DLL: a
+// multithreaded and a single-threaded device, each with an immediate and a deferred context, since each may run its own functions.
+void installSystemHooks() {
+    static std::atomic<bool> once{false};
+    if (once.exchange(true)) return;
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    const std::wstring path = std::wstring(sys) + L"\\d3d11.dll";
+    HMODULE m = LoadLibraryW(path.c_str());
+    auto create = m ? reinterpret_cast<CreateDeviceFn>(GetProcAddress(m, "D3D11CreateDevice")) : nullptr;
+    if (!create) { logLine("hooks: the system d3d11.dll gave no D3D11CreateDevice; nothing watched"); return; }
+    const MH_STATUS init = MH_Initialize();
+    if (init != MH_OK && init != MH_ERROR_ALREADY_INITIALIZED) { logLine("hooks: MinHook would not start (%s)", MH_StatusToString(init)); return; }
+    const UINT flagSets[2] = {0, D3D11_CREATE_DEVICE_SINGLETHREADED};
+    const char* names[2][2] = {{"multithreaded immediate", "multithreaded deferred"}, {"single-threaded immediate", "single-threaded deferred"}};
+    for (int f = 0; f < 2; ++f) {
+        ID3D11Device* dev = nullptr;
+        ID3D11DeviceContext* ctx = nullptr;
+        HRESULT hr = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, flagSets[f], nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        if (FAILED(hr)) hr = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, flagSets[f], nullptr, 0, D3D11_SDK_VERSION, &dev, nullptr, &ctx);
+        if (FAILED(hr) || !dev || !ctx) { logLine("hooks: no throwaway device for %s (0x%08lX)", names[f][0], static_cast<unsigned long>(hr)); continue; }
+        detourContext(ctx, names[f][0]);
+        ID3D11DeviceContext* deferred = nullptr;
+        if (SUCCEEDED(dev->CreateDeferredContext(0, &deferred)) && deferred) {
+            detourContext(deferred, names[f][1]);
+            deferred->Release();
+        }
+        ctx->Release();
+        dev->Release();
+    }
+    logLine("hooks: %d set(s) of system d3d11 functions detoured (throwaway devices released)", g_variantsUsed);
+}
+
+}  // namespace
+
+// ---- exports -------------------------------------------------------------------------------------------------------------------------
+
+extern "C" HRESULT WINAPI FV_D3D11CreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
+                                               const D3D_FEATURE_LEVEL* levels, UINT count, UINT sdk, ID3D11Device** device,
+                                               D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context) {
+    ensureInit();
+    installSystemHooks();
+    if (!g_nextCreateDevice) return E_FAIL;
+    return g_nextCreateDevice(adapter, type, software, flags, levels, count, sdk, device, level, context);
+}
+
+extern "C" HRESULT WINAPI FV_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
+                                                           const D3D_FEATURE_LEVEL* levels, UINT count, UINT sdk,
+                                                           const DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap, ID3D11Device** device,
+                                                           D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context) {
+    ensureInit();
+    installSystemHooks();
+    if (!g_nextCreateDeviceAndSwapChain) return E_FAIL;
+    return g_nextCreateDeviceAndSwapChain(adapter, type, software, flags, levels, count, sdk, desc, swap, device, level, context);
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
+    if (reason == DLL_PROCESS_ATTACH) {
+        g_self = inst;
+        DisableThreadLibraryCalls(inst);
+        wchar_t path[MAX_PATH] = {};
+        GetModuleFileNameW(inst, path, MAX_PATH);
+        std::wstring p(path);
+        const size_t slash = p.find_last_of(L"\\/");
+        g_dir = slash == std::wstring::npos ? L"." : p.substr(0, slash);
+    }
+    return TRUE;
+}

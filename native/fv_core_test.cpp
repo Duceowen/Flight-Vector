@@ -1,0 +1,450 @@
+// Tests for fv_core.h. Build: cl /std:c++17 /EHsc fv_core_test.cpp (or g++ -std=c++17). Exit 0 when every check passes.
+#include "fv_core.h"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+namespace {
+int g_checks = 0, g_failed = 0;
+void check(bool ok, const char* what) {
+    ++g_checks;
+    if (!ok) { ++g_failed; std::printf("FAILED: %s\n", what); }
+}
+bool closeTo(float a, float b, float tol) { return std::fabs(a - b) <= tol; }
+
+void packQuat(const float q[4], uint32_t bits[2]) {
+    uint32_t p[4];
+    for (int i = 0; i < 4; ++i) p[i] = static_cast<uint32_t>(std::lround((q[i] + 1.0f) * 32767.0f)) & 0xFFFFu;
+    bits[0] = p[0] | (p[1] << 16);
+    bits[1] = p[2] | (p[3] << 16);
+}
+void axisAngle(float ax, float ay, float az, float deg, float q[4]) {
+    const float h = deg * 0.008726646f, n = std::sqrt(ax * ax + ay * ay + az * az), s = std::sin(h) / n;
+    q[0] = ax * s; q[1] = ay * s; q[2] = az * s; q[3] = std::cos(h);
+}
+// The game's layout: camera-relative clip columns (no translation from the eye), row 274 forward, row 275 the world eye.
+void rowsFor(const float r[3], const float u[3], const float f[3], const float eye[3], float fx, float fy, float rows[6][4]) {
+    std::memset(rows, 0, sizeof(float) * 24);
+    for (int k = 0; k < 3; ++k) {
+        rows[k][0] = fx * r[k];
+        rows[k][1] = fy * u[k];
+        rows[k][3] = f[k];
+        rows[4][k] = f[k];
+        rows[5][k] = eye[k];
+    }
+    rows[3][2] = 0.025f;   // the near term
+}
+void putRecord(std::vector<uint8_t>& pool, uint32_t index, const float pos[3], const uint32_t qb[2], uint32_t base = 7) {
+    uint8_t* rec = pool.data() + static_cast<size_t>(index) * fv::kRecordBytes;
+    const float scale = 1.0f;
+    std::memcpy(rec, &base, 4);
+    std::memcpy(rec + fv::kRecordScaleOffset, &scale, 4);
+    std::memcpy(rec + fv::kRecordQuatOffset, qb, 8);
+    std::memcpy(rec + fv::kRecordPosOffset, pos, 12);
+}
+
+void cameraTests() {
+    const float r[3] = {1, 0, 0}, u[3] = {0, 1, 0}, f[3] = {0, 0, 1}, eye[3] = {1000.0f, -20.0f, 5000.0f};
+    float rows[6][4];
+    rowsFor(r, u, f, eye, 0.615f, 1.470f, rows);
+    fv::Camera c;
+    check(fv::readCamera(rows, c), "a perspective camera reads");
+    check(closeTo(c.aspect(), 1.470f / 0.615f, 1e-3f), "the aspect is fy / fx (2.39 on a 3440x1440 screen)");
+    check(closeTo(c.eye[2], 5000.0f, 1e-3f) && closeTo(c.forward[2], 1.0f, 1e-6f), "the eye is row 275 and the axes come back");
+    rows[0][2] = 0.5f;
+    check(!fv::readCamera(rows, c), "rows with a clip z term are not this camera layout");
+    rowsFor(r, u, f, eye, 0.615f, 1.470f, rows);
+    rows[3][2] = 0.0f;
+    check(!fv::readCamera(rows, c), "no near term, no camera");
+}
+
+void nearestTests() {
+    std::vector<uint8_t> pool(64 * fv::kRecordBytes, 0);
+    float q[4];
+    axisAngle(0, 1, 0, 30, q);
+    uint32_t qb[2];
+    packQuat(q, qb);
+    const float eye[3] = {100.0f, 50.0f, -200.0f};
+    const float near1[3] = {100.0f, 50.01f, -200.0f}, near2[3] = {101.0f, 50.0f, -200.0f}, far[3] = {400.0f, 0.0f, 0.0f};
+    putRecord(pool, 40, near2, qb);
+    putRecord(pool, 12, near1, qb);
+    putRecord(pool, 3, far, qb);
+    const float zeroPos[3] = {100.0f, 50.0f, -200.0f};
+    const uint32_t zeroQ[2] = {0, 0};
+    putRecord(pool, 50, zeroPos, zeroQ);       // right at the eye but no valid quaternion: a zeroed slot
+    fv::Nearest<4> n;
+    const uint32_t scanned = fv::nearestRecords(pool.data(), pool.size(), eye, 20.0f, n);
+    check(scanned == 64, "every whole record is scanned");
+    check(n.count == 2 && n.index[0] == 12 && n.index[1] == 40, "the nearest records with a valid quaternion come back nearest first");
+    check(closeTo(n.dist[0], 0.01f, 1e-3f), "with their distances");
+    const fv::Record rec = fv::readRecord(pool.data() + 12 * fv::kRecordBytes);
+    check(rec.quatBits[0] == qb[0] && rec.base == 7 && closeTo(rec.scale, 1.0f, 0), "a record's fields read back");
+}
+
+void strideTests() {
+    // The flown pool's records are 336 bytes; the same fields at the same offsets within each.
+    std::vector<uint8_t> pool(10 * fv::kPoolStride, 0);
+    float q[4];
+    axisAngle(0, 0, 1, 10, q);
+    uint32_t qb[2];
+    packQuat(q, qb);
+    const float eye[3] = {5.0f, 5.0f, 5.0f}, pos[3] = {5.0f, 5.02f, 5.0f};
+    uint8_t* rec = pool.data() + 7 * fv::kPoolStride;
+    const float scale = 1.0f;
+    std::memcpy(rec + fv::kRecordScaleOffset, &scale, 4);
+    std::memcpy(rec + fv::kRecordQuatOffset, qb, 8);
+    std::memcpy(rec + fv::kRecordPosOffset, pos, 12);
+    fv::Nearest<4> n;
+    check(fv::nearestRecords(pool.data(), pool.size(), eye, 1.0f, n, fv::kPoolStride) == 10 && n.count == 1 && n.index[0] == 7,
+          "a 336-byte pool is scanned at its own stride");
+}
+
+void steadinessTests() {
+    // The ship turns 90 degrees about up over 90 frames; the camera turns with it. Under the right convention the camera's forward in
+    // the ship's frame stays put.
+    fv::Steadiness ship, other;
+    float otherQ[4];
+    axisAngle(1, 0, 0, 20, otherQ);
+    uint32_t otherBits[2];
+    packQuat(otherQ, otherBits);
+    for (int i = 0; i <= 90; ++i) {
+        float q[4];
+        axisAngle(0, 1, 0, static_cast<float>(i), q);
+        uint32_t qb[2];
+        packQuat(q, qb);
+        float qu[4];
+        fv::unpackQuat(qb, qu);
+        const float fShip[3] = {0, 0, 1};
+        float fWorld[3];
+        fv::turn(qu, fShip, fWorld);
+        ship.note(fWorld, qb);
+        other.note(fWorld, otherBits);     // a record that does not turn with the ship (a station, a planet's tile)
+    }
+    check(ship.maxWorld > 85.0 && ship.maxWorld < 95.0, "the world turn is measured from the start");
+    check(ship.maxUndo < 2.0, "the ship's record: the camera barely moves in its frame (only the packing's rounding)");
+    check(std::string(ship.verdict()) == "ship", "and the verdict says ship");
+    check(std::string(other.verdict()) == "not-ship", "a record that does not turn with the ship is not the ship");
+}
+
+void swingTests() {
+    // The ship turns 120 degrees while the camera swings up to 6 degrees inside the cockpit: still the ship.
+    fv::Steadiness s;
+    for (int i = 0; i <= 120; ++i) {
+        float q[4], sw[4];
+        axisAngle(0.2f, 1, 0.1f, static_cast<float>(i), q);
+        axisAngle(0, 1, 0, 6.0f * std::sin(i * 0.2f), sw);
+        uint32_t qb[2];
+        packQuat(q, qb);
+        float qu[4];
+        fv::unpackQuat(qb, qu);
+        const float f0[3] = {0, 0, 1};
+        float fShip[3], fWorld[3];
+        fv::turn(sw, f0, fShip);
+        fv::turn(qu, fShip, fWorld);
+        s.note(fWorld, qb);
+    }
+    check(s.maxUndo < 8.0 && std::string(s.verdict()) == "ship", "a ship's record is still the ship through a 6 degree cockpit swing");
+}
+
+void speedTests() {
+    fv::EyeSpeed s;
+    for (int i = 0; i < 61; ++i) {
+        const float eye[3] = {0.0f, 0.0f, 5.0f * static_cast<float>(i)};
+        s.note(eye, i / 60.0);
+    }
+    check(closeTo(static_cast<float>(s.speed()), 300.0f, 0.5f), "the eye's movement gives the speed (5 m a 60 Hz frame = 300 m/s)");
+    const float jump[3] = {0.0f, 5000.0f, 0.0f};
+    s.note(jump, 61 / 60.0);
+    check(s.jumps == 1, "a coordinate re-anchor is a jump, left out");
+}
+void velocityTests() {
+    fv::Velocity v;
+    float out[3];
+    check(!v.get(out), "no velocity from one sample");
+    for (int i = 0; i <= 60; ++i) {
+        const float eye[3] = {3.0f * i, 0.0f, -1.5f * i};        // 180 m/s x, -90 m/s z at 60 Hz
+        v.add(eye, i / 60.0);
+    }
+    check(v.get(out) && closeTo(out[0], 180.0f, 0.5f) && closeTo(out[2], -90.0f, 0.5f), "the velocity over the window");
+    // A turn of the velocity: the last 0.12 s follow it, the 0.5 s window lags.
+    fv::Velocity w;
+    for (int i = 0; i <= 60; ++i) {
+        const float eye[3] = {i <= 50 ? 3.0f * i : 150.0f, 0.0f, i <= 50 ? 0.0f : 3.0f * (i - 50)};
+        w.add(eye, i / 60.0);
+    }
+    float shortV[3], longV[3];
+    check(w.get(shortV, nullptr, 0.12) && w.get(longV) && shortV[2] > 170.0f && std::fabs(shortV[0]) < 1.0f && longV[0] > 100.0f,
+          "the recent velocity follows a turn the half-second window still lags");
+    const float jump[3] = {5000.0f, 0.0f, 0.0f};
+    v.add(jump, 61 / 60.0);
+    check(!v.get(out), "a re-anchor starts the window again");
+}
+
+void shipPickTests() {
+    uint32_t ship[2], other[2], bone[2];
+    float q[4];
+    axisAngle(0, 1, 0, 40, q); packQuat(q, ship);
+    axisAngle(1, 0, 0, 10, q); packQuat(q, other);
+    axisAngle(0, 0, 1, 70, q); packQuat(q, bone);
+    fv::NearRecord recs[] = {
+        {1, 0.20f, {bone[0], bone[1]}, {0, 0, 0}},
+        {2, 0.60f, {ship[0], ship[1]}, {0, 0, 0}}, {3, 2.0f, {ship[0], ship[1]}, {0, 0, 0}}, {4, 7.0f, {ship[0], ship[1]}, {0, 0, 0}},
+        {5, 15.0f, {other[0], other[1]}, {0, 0, 0}}, {6, 16.0f, {other[0], other[1]}, {0, 0, 0}},
+    };
+    const fv::ShipPick p = fv::pickShip(recs, 6);
+    check(p.found && p.quat[0] == ship[0] && p.quat[1] == ship[1] && p.members == 3, "the largest group of one quaternion is the ship");
+    check(closeTo(p.nearest, 0.6f, 1e-6f), "with its nearest member's distance");
+    fv::NearRecord lone[] = {{1, 0.2f, {bone[0], bone[1]}, {0, 0, 0}}};
+    check(!fv::pickShip(lone, 1).found, "a quaternion nobody else shares is not picked");
+    check(closeTo(static_cast<float>(fv::quatAngleDeg(ship, ship)), 0.0f, 0.5f) && fv::quatAngleDeg(ship, other) > 30.0, "quaternion angles");
+    std::vector<uint8_t> pool(5 * fv::kPoolStride, 0);
+    const float eye[3] = {0, 0, 0};
+    for (uint32_t i = 0; i < 5; ++i) {
+        uint8_t* rec = pool.data() + i * fv::kPoolStride;
+        const float pos[3] = {static_cast<float>(i), 0, 0};
+        const float scale = i == 3 ? 0.5f : 1.0f;
+        std::memcpy(rec + fv::kRecordScaleOffset, &scale, 4);
+        std::memcpy(rec + fv::kRecordQuatOffset, ship, 8);
+        std::memcpy(rec + fv::kRecordPosOffset, pos, 12);
+    }
+    fv::NearRecord got[8];
+    const int n = fv::collectNear(pool.data(), pool.size(), fv::kPoolStride, 0, 5, eye, 2.5f, got, 8);
+    check(n == 3 && got[2].index == 2, "records within range with scale near 1 (index 3 is scaled, 4 too far)");
+}
+
+void frameTests() {
+    const float r[3] = {1, 0, 0}, u[3] = {0, 1, 0}, f[3] = {0, 0, 1}, eye[3] = {0, 0, 0};
+    float rows[6][4];
+    rowsFor(r, u, f, eye, 0.615f, 1.470f, rows);
+    fv::Camera cam;
+    fv::readCamera(rows, cam);
+    float q[4];
+    axisAngle(0, 1, 0, 90, q);
+    uint32_t qb[2];
+    packQuat(q, qb);
+    const float vel[3] = {200.0f, 0.0f, 0.0f};
+    const fv::Frame fr = fv::buildFrame(rows, cam, true, vel, true, qb, 7, 1000);
+    check(fr.magic == fv::kMagic && fr.version == 2 && fr.size == 192 && fr.frame == 7, "the frame header");
+    check((fr.flags & fv::kFlagShipQuat) != 0, "the ship's rotation goes with the pose");
+    check(closeTo(fr.speed, 200.0f, 1e-3f) && (fr.flags & fv::kFlagVelocity) && (fr.flags & fv::kFlagViewDirection), "speed and flags");
+    check(closeTo(fr.view[0], 1.0f, 1e-3f), "in the camera's axes the travel is to the right");
+    check(closeTo(fr.shipDirection[2], 1.0f, 2e-3f), "in the ship's axes the travel is straight ahead");
+    check(!(fr.flags & fv::kFlagPrograde) && (fr.flags & fv::kFlagShipPose) && (fr.flags & fv::kFlagShipDirection),
+          "no prograde marker for travel at 90 degrees; the ship pose is published");
+    const float slow[3] = {0.1f, 0, 0};
+    const fv::Frame st = fv::buildFrame(rows, cam, true, slow, false, qb, 8, 1000);
+    check((st.flags & fv::kFlagVelocity) && st.speed == 0.0f && !(st.flags & fv::kFlagViewDirection), "below 0.5 m/s: stationary");
+}
+void pairTests() {
+    // The ship turns 2 degrees a frame; each camera sample sees the pool one frame ahead (cur) half the time. The chooser must pick the
+    // quaternion of the camera's own frame every time: then the camera's forward in the ship stays put.
+    fv::PairChooser ch;
+    uint32_t prev[2] = {0, 0}, cur[2] = {0, 0};
+    double worst = 0;
+    float first[3] = {0, 0, 0};
+    bool haveFirst = false;
+    for (int frame = 1; frame < 120; ++frame) {
+        float q[4], qn[4];
+        axisAngle(0, 1, 0, 2.0f * frame, q);
+        axisAngle(0, 1, 0, 2.0f * (frame + 1), qn);
+        uint32_t own[2], next[2];
+        packQuat(q, own);
+        packQuat(qn, next);
+        const bool ahead = (frame % 2) == 0;          // this sample came after the next frame's pool write
+        if (ahead) { std::memcpy(prev, own, 8); std::memcpy(cur, next, 8); }
+        else { std::memcpy(cur, own, 8); uint32_t before[2]; float qb[4]; axisAngle(0, 1, 0, 2.0f * (frame - 1), qb); packQuat(qb, before); std::memcpy(prev, before, 8); }
+        float qu[4];
+        fv::unpackQuat(own, qu);
+        const float fShip[3] = {0, 0, 1};
+        float fWorld[3];
+        fv::turn(qu, fShip, fWorld);
+        const int pick = ch.choose(fWorld, cur, true, prev, true);
+        const uint32_t* used = pick == 0 ? cur : prev;
+        float qp[4], qc[4], f[3];
+        fv::unpackQuat(used, qp);
+        fv::conj(qp, qc);
+        fv::turn(qc, fWorld, f);
+        if (!haveFirst) { std::memcpy(first, f, sizeof(f)); haveFirst = true; }
+        const double a = fv::angleDeg(first, f);
+        if (a > worst) worst = a;
+    }
+    check(ch.picks[0] == 60 && ch.picks[1] == 59, "the chooser picks the camera's own frame's quaternion every time");
+    check(worst < 1.2, "so the camera stays put in the ship's frame but for the 16-bit packing (under a degree), not 2 degrees a frame");
+}
+void offsetTests() {
+    // A fast roll (8 degrees a frame) at 400 m/s; the camera 1.5 m from the reference part; the pool a frame ahead half the time.
+    fv::OffsetChooser ch;
+    const float offShip[3] = {0.3f, 1.2f, 0.8f};          // the eye from the part, in the ship's frame
+    auto snap = [&](int frame, fv::Snapshot& s, float eyeOut[3]) {
+        float q[4];
+        axisAngle(0, 0, 1, 8.0f * frame, q);
+        packQuat(q, s.quat);
+        float qu[4];
+        fv::unpackQuat(s.quat, qu);
+        const float pos[3] = {0.0f, 0.0f, 6.7f * frame};
+        std::memcpy(s.pos, pos, sizeof(pos));
+        float offW[3];
+        fv::turn(qu, offShip, offW);
+        for (int i = 0; i < 3; ++i) eyeOut[i] = pos[i] + offW[i];
+    };
+    int right = 0, total = 0;
+    for (int frame = 1; frame < 100; ++frame) {
+        fv::Snapshot own, other;
+        float eye[3], unused[3];
+        snap(frame, own, eye);
+        const bool ahead = frame % 2 == 0;
+        snap(ahead ? frame + 1 : frame - 1, other, unused);
+        const int pick = ahead ? ch.choose(eye, other, true, own, true) : ch.choose(eye, own, true, other, true);
+        const bool gotOwn = ahead ? pick == 1 : pick == 0;
+        right += gotOwn ? 1 : 0;
+        ++total;
+    }
+    check(right == total, "by offset, the camera's own pool frame is picked every time through a fast roll at speed");
+}
+void centerTests() {
+    // 300 m/s along world +z, accelerating at 40 m/s^2, pitching at 60 deg/s; the eye 2 m up and 8 m forward of the centre.
+    fv::CenterFit cf;
+    const float r[3] = {0.0f, 2.0f, 8.0f};
+    double worstEye = 0, worstCenter = 0;
+    fv::Velocity eyeV, centerV;
+    for (int i = 0; i < 240; ++i) {
+        const double tt = i / 60.0;
+        float q[4];
+        axisAngle(1, 0, 0, static_cast<float>(60.0 * tt), q);
+        uint32_t qb[2];
+        packQuat(q, qb);
+        float qu[4];
+        fv::unpackQuat(qb, qu);
+        float w[3];
+        fv::turn(qu, r, w);
+        const double cz = 300.0 * tt + 20.0 * tt * tt;
+        const float eye[3] = {w[0], w[1], static_cast<float>(cz + w[2])};
+        cf.add(tt, eye, qb);
+        cf.fit();
+        float cpos[3];
+        cf.center(eye, qb, cpos);
+        eyeV.add(eye, tt);
+        centerV.add(cpos, tt);
+        float ve[3], vc[3];
+        if (i > 90 && eyeV.get(ve, nullptr, 0.12) && centerV.get(vc, nullptr, 0.12)) {
+            const float ze[3] = {0, 0, 1};
+            const float ne = std::sqrt(fv::dot3(ve, ve)), nc = std::sqrt(fv::dot3(vc, vc));
+            const float de[3] = {ve[0] / ne, ve[1] / ne, ve[2] / ne}, dc[3] = {vc[0] / nc, vc[1] / nc, vc[2] / nc};
+            const double ae = fv::angleDeg(de, ze), ac = fv::angleDeg(dc, ze);
+            if (ae > worstEye) worstEye = ae;
+            if (ac > worstCenter) worstCenter = ac;
+        }
+    }
+    check(cf.haveR && closeTo(static_cast<float>(cf.r[1]), 2.0f, 0.2f) && closeTo(static_cast<float>(cf.r[2]), 8.0f, 0.3f),
+          "the fit finds where the eye sits from the ship's turning centre");
+    check(worstEye > 1.0, "the eye's own velocity is tilted by the pitch (the arc)");
+    check(worstCenter < 0.3, "the centre's velocity is not");
+}
+void followTests() {
+    // Prediction: 4 degrees a step about x, carried 2.5 steps on.
+    float a[4], b[4], want[4], got[4];
+    axisAngle(1, 0, 0, 40, a);
+    axisAngle(1, 0, 0, 44, b);
+    axisAngle(1, 0, 0, 54, want);
+    fv::predictQuat(a, b, 2.5, got);
+    check(fv::quatAngleDegF(got, want) < 0.05, "the rotation is carried on at its last rate");
+    // After a reshuffle: the ship's group (2 members, 3 degrees from the expectation) beats a bigger group 150 degrees out.
+    uint32_t ship[2], other[2];
+    float q[4];
+    axisAngle(1, 0, 0, 57, q); packQuat(q, ship);
+    axisAngle(0, 1, 0, 150, q); packQuat(q, other);
+    fv::NearRecord recs[] = {{1, 0.0f, {other[0], other[1]}, {0, 0, 0}}, {2, 0.1f, {other[0], other[1]}, {0, 0, 0}},
+                             {3, 0.2f, {other[0], other[1]}, {0, 0, 0}}, {4, 6.0f, {ship[0], ship[1]}, {0, 0, 0}},
+                             {5, 7.0f, {ship[0], ship[1]}, {0, 0, 0}}};
+    const fv::ShipPick p = fv::pickShipNear(recs, 5, want, true, 15.0);
+    check(p.found && p.quat[0] == ship[0] && p.members == 2, "the group nearest the expected rotation is taken, not the largest");
+    check(!fv::pickShipNear(recs, 3, want, true, 15.0).found, "and none when no group is near the expectation");
+}
+void cameraPickTests() {
+    // The ship turned 40 degrees about y, the camera swung 12 degrees in it (a hard roll's real swing); a weapon group points 50
+    // degrees off. The ship's group is the largest: it must win, swing and all, and the weapon must never be taken.
+    float qs[4], qg[4], qsw[4];
+    axisAngle(0, 1, 0, 40, qs);
+    axisAngle(0.3f, 1, 0, 90, qg);
+    uint32_t ship[2], gimbal[2];
+    packQuat(qs, ship);
+    packQuat(qg, gimbal);
+    float qsu[4];
+    fv::unpackQuat(ship, qsu);
+    axisAngle(0, 0, 1, 12, qsw);                       // the camera's swing in the ship's frame
+    const float z[3] = {0, 0, 1}, y[3] = {0, 1, 0};
+    float zs[3], ys[3], fW[3], uW[3];
+    fv::turn(qsw, z, zs);
+    fv::turn(qsw, y, ys);
+    fv::turn(qsu, zs, fW);
+    fv::turn(qsu, ys, uW);
+    fv::CameraInShip cis;                               // the usual place: +z, +y
+    fv::NearRecord recs[] = {{1, 9.0f, {gimbal[0], gimbal[1]}, {0, 0, 0}}, {2, 9.5f, {gimbal[0], gimbal[1]}, {0, 0, 0}},
+                             {3, 2.0f, {ship[0], ship[1]}, {0, 0, 0}}, {4, 3.0f, {ship[0], ship[1]}, {0, 0, 0}},
+                             {5, 4.0f, {ship[0], ship[1]}, {0, 0, 0}}};
+    double sw = 0;
+    const fv::ShipPick p = fv::pickShipByCamera(recs, 5, cis, fW, uW, 30.0, &sw);
+    check(p.found && p.quat[0] == ship[0] && p.members == 3, "the largest group within the swing limit is the ship");
+    check(closeTo(static_cast<float>(sw), 12.0f, 0.5f), "and its swing is the camera's real 12 degrees");
+    check(!fv::pickShipByCamera(recs, 2, cis, fW, uW, 30.0).found, "a group pointing 50+ degrees off is never the ship");
+    check(cis.have, "the camera's place starts known");
+    check(!cis.learnIfClose(ship, fW, uW, 3.0), "a 12-degree swing teaches nothing");
+    fv::CameraInShip unknown;
+    unknown.have = false;
+    check(!fv::pickShipByCamera(recs, 5, unknown, fW, uW, 30.0).found, "unknown place: groups under six parts are not taken");
+    // The ship's rotation from the camera and a held swing: exactly the ship's when the swing is the camera's real one.
+    float fS[3], uS[3], qr[4];
+    fv::CameraInShip::axesIn(ship, fW, uW, fS, uS);
+    fv::shipFromCamera(fW, uW, fS, uS, qr);
+    check(fv::quatAngleDegF(qr, qsu) < 0.05, "the ship's rotation comes back from the camera and its swing");
+    float qo[4], fW2[3], uW2[3];
+    axisAngle(1, 0.2f, 0.5f, 170, qo);                  // a big turn of the whole ship with the camera in it
+    float qn[4];
+    fv::qmul(qo, qsu, qn);
+    fv::turn(qo, fW, fW2);
+    fv::turn(qo, uW, uW2);
+    fv::shipFromCamera(fW2, uW2, fS, uS, qr);
+    check(fv::quatAngleDegF(qr, qn) < 0.05, "and follows the camera through a 170-degree turn");
+    // Choosing at the camera's time: with a recent swing the group that keeps it wins even when another is larger.
+    fv::Group groups[8];
+    const int ng = fv::groupsOf(recs, 5, groups, 8);
+    check(ng == 2, "two groups of two parts or more");
+    double dev = 0;
+    const int byStep = fv::chooseGroup(groups, ng, cis, fW, uW, fS, uS, 3.0, 30.0, &dev);
+    check(byStep >= 0 && groups[byStep].quat[0] == ship[0] && dev < 0.1, "the group that keeps the recent swing is the ship");
+    float fS2[3], uS2[3];
+    float qoff[4];
+    axisAngle(1, 0, 0, 6, qoff);                       // a swing 6 degrees from every group's
+    fv::turn(qoff, fS, fS2);
+    fv::turn(qoff, uS, uS2);
+    check(fv::chooseGroup(groups, ng, cis, fW, uW, fS2, uS2, 3.0, 30.0) < 0, "none when every group jumps the swing 3+ degrees");
+    fv::Group far[2] = {{{gimbal[0], gimbal[1]}, 9, 26.0f}, {{ship[0], ship[1]}, 4, 3.0f}};
+    fv::CameraInShip wide;
+    const int bySize = fv::chooseGroup(far, 2, wide, fW, uW, nullptr, nullptr, 3.0, 180.0);
+    check(bySize == 1, "without a recent swing a nearby group beats a larger one 26 m off");
+    char text[256];
+    fv::describeGroups(recs, 5, cis, fW, uW, nullptr, text, sizeof(text));
+    check(std::string(text).find("[m=3") == 0, "the log lists the largest group first");
+}
+}  // namespace
+
+
+int main() {
+    cameraTests();
+    nearestTests();
+    strideTests();
+    steadinessTests();
+    swingTests();
+    speedTests();
+    velocityTests();
+    shipPickTests();
+    frameTests();
+    pairTests();
+    offsetTests();
+    centerTests();
+    followTests();
+    cameraPickTests();
+    std::printf("fv_core_test: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+}
