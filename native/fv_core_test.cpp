@@ -23,6 +23,12 @@ void axisAngle(float ax, float ay, float az, float deg, float q[4]) {
     const float h = deg * 0.008726646f, n = std::sqrt(ax * ax + ay * ay + az * az), s = std::sin(h) / n;
     q[0] = ax * s; q[1] = ay * s; q[2] = az * s; q[3] = std::cos(h);
 }
+void qmul(const float a[4], const float b[4], float out[4]) {   // rotate by a, then by b
+    out[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
+    out[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+    out[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
+    out[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
+}
 // The game's layout: camera-relative clip columns (no translation from the eye), row 274 forward, row 275 the world eye.
 void rowsFor(const float r[3], const float u[3], const float f[3], const float eye[3], float fx, float fy, float rows[6][4]) {
     std::memset(rows, 0, sizeof(float) * 24);
@@ -179,6 +185,20 @@ void velocityTests() {
     const float jump[3] = {5000.0f, 0.0f, 0.0f};
     v.add(jump, 61 / 60.0);
     check(!v.get(out), "a re-anchor starts the window again");
+    // Noisy positions: each step carries the whole noise, the slope spreads it over the window.
+    fv::Velocity n;
+    uint32_t seed = 1;
+    auto noise = [&seed]() {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<float>((seed >> 8) & 0xFFFF) / 65535.0f - 0.5f;
+    };
+    for (int i = 0; i <= 40; ++i) {
+        const float eye[3] = {100.0f * i / 60.0f + noise(), noise(), noise()};
+        n.add(eye, i / 60.0);
+    }
+    float med[3], fit[3];
+    check(n.get(med) && n.slope(fit), "both estimators answer");
+    check(std::fabs(fit[0] - 100.0f) < std::fabs(med[0] - 100.0f), "the slope is closer than the median of noisy steps");
 }
 
 void shipPickTests() {
@@ -235,6 +255,34 @@ void frameTests() {
     const float slow[3] = {0.1f, 0, 0};
     const fv::Frame st = fv::buildFrame(rows, cam, true, slow, false, qb, 8, 1000);
     check((st.flags & fv::kFlagVelocity) && st.speed == 0.0f && !(st.flags & fv::kFlagViewDirection), "below 0.5 m/s: stationary");
+    // A direction almost in the camera's plane projects far off screen: it is clamped to the edge, not dropped (a dropped marker
+    // resets the plugin's smoother and flashes), and the retrograde, behind the camera, is still dropped.
+    const float flatVel[3] = {100.0f, 0.0f, 0.01f};
+    const fv::Frame e = fv::buildFrame(rows, cam, true, flatVel, false, qb, 9, 1000);
+    check((e.flags & fv::kFlagVelocity) && (e.flags & fv::kFlagPrograde) && e.progradeU >= 0.0f && e.progradeU <= 1.0f &&
+          e.progradeV >= 0.0f && e.progradeV <= 1.0f && !(e.flags & fv::kFlagRetrograde),
+          "a marker past the edge is clamped to it; one behind the camera is dropped");
+}
+
+void directionFilterTests() {
+    fv::DirectionFilter f;
+    float out[3] = {0, 0, 0};
+    double worstIn = 0, worstOut = 0;
+    const double deg = 57.29577951308232;
+    for (int i = 0; i < 40; ++i) {
+        const float a = (i & 1 ? 10.0f : -10.0f) / static_cast<float>(deg);
+        const float u[3] = {std::sin(a), 0, std::cos(a)};
+        check(f.update(u, i * 0.016, out), "the filter answers a finite direction");
+        if (i > 5) {
+            worstIn = std::fmax(worstIn, 10.0);
+            worstOut = std::fmax(worstOut, std::fabs(std::atan2(out[0], out[2]) * deg));
+        }
+    }
+    check(worstOut < 0.5 * worstIn, "the filter damps alternating direction noise");
+    const float turn[3] = {1, 0, 0};
+    check(f.update(turn, 1.0, out) && out[0] > 0.9f, "a jump too large for one frame is taken, not smeared");
+    f.reset();
+    check(f.update(turn, 2.0, out) && out[0] > 0.9f, "after a reset the next direction starts the filter");
 }
 void pairTests() {
     // The ship turns 2 degrees a frame; each camera sample sees the pool one frame ahead (cur) half the time. The chooser must pick the
@@ -341,6 +389,46 @@ void centerTests() {
     check(worstEye > 1.0, "the eye's own velocity is tilted by the pitch (the arc)");
     check(worstCenter < 0.3, "the centre's velocity is not");
 }
+
+void faOffTests() {
+    // FA-off: constant velocity in world (+z), the ship pitching and yawing while the eye sits 3 m off the turning centre.
+    // The eye's velocity then swings with the ship; the centre's must stay pointed along +z whatever the camera does.
+    fv::CenterFit cf;
+    const float r[3] = {1.0f, 2.0f, 3.0f};
+    fv::Velocity eyeV, centreV;
+    double worstEye = 0, worstCentre = 0;
+    for (int i = 0; i < 300; ++i) {
+        const double tt = i / 60.0;
+        float q[4], yaw[4], both[4];
+        axisAngle(1, 0, 0, static_cast<float>(90.0 * tt), q);
+        axisAngle(0, 1, 0, static_cast<float>(70.0 * tt), yaw);
+        // Pitch then yaw: a rotation about a changing axis, so the fit is conditioned in all three components.
+        qmul(yaw, q, both);
+        uint32_t qb[2];
+        packQuat(both, qb);
+        float qu[4], w[3];
+        fv::unpackQuat(qb, qu);
+        fv::turn(qu, r, w);
+        const float eye[3] = {w[0], w[1], 400.0f * static_cast<float>(tt) + w[2]};
+        cf.add(tt, eye, qb);
+        cf.fit();
+        float cpos[3];
+        cf.center(eye, qb, cpos);
+        eyeV.add(eye, tt);
+        centreV.add(cpos, tt);
+        float ve[3], vc[3];
+        if (i > 100 && eyeV.get(ve, nullptr, 0.12) && centreV.get(vc, nullptr, 0.12)) {
+            const float z[3] = {0, 0, 1};
+            const double ae = fv::angleDeg(ve, z), ac = fv::angleDeg(vc, z);
+            worstEye = std::fmax(worstEye, ae);
+            worstCentre = std::fmax(worstCentre, ac);
+        }
+    }
+    check(cf.haveR && std::fabs(cf.r[0] - 1.0) < 0.5 && std::fabs(cf.r[1] - 2.0) < 0.5 && std::fabs(cf.r[2] - 3.0) < 0.5,
+          "the fit recovers the eye's offset in FA-off");
+    check(worstEye > 0.5, "the eye's velocity swings with the ship in FA-off");
+    check(worstCentre < 0.2, "the centre's velocity stays fixed in world as the ship turns");
+}
 void followTests() {
     // Prediction: 4 degrees a step about x, carried 2.5 steps on.
     float a[4], b[4], want[4], got[4];
@@ -440,6 +528,7 @@ int main() {
     velocityTests();
     shipPickTests();
     frameTests();
+    directionFilterTests();
     pairTests();
     offsetTests();
     centerTests();

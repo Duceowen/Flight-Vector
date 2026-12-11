@@ -17,6 +17,7 @@
 // except the two quaternion helpers' formulas.
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -76,6 +77,50 @@ inline bool readCameraBytes(const void* rowsBytes, Camera& c) {
     float rows[6][4];
     std::memcpy(rows, rowsBytes, sizeof(rows));
     return readCamera(rows, c);
+}
+
+// The layout Elite build 337337 uses (found 2026-12-10 by dumping the constant buffers): rows 274 and 275 the eye, rows 276..278 the
+// camera's right, up and forward in world axes (validated: in straight flight the forward is within a few degrees of the eye's own
+// direction of travel). The buffer is reused for other draws, so the projection rows are not always present: rows 270 y is the
+// vertical projection scale when it is positive, and tan(30 deg) (a 60 degree vertical view) stands in otherwise. v holds rows 270..283.
+constexpr unsigned kViewFirstRow = 270;
+constexpr unsigned kViewRows = 14;
+constexpr unsigned kViewEndBytes = (kViewFirstRow + kViewRows) * 16;
+
+inline bool readCameraView(const float v[kViewRows][4], float aspect, Camera& c) {
+    for (int i = 0; i < 3; ++i) if (v[4][i] != v[5][i]) return false;
+    const float eye[3] = {v[4][0], v[4][1], v[4][2]};
+    if (!finite3(eye) || dot3(eye, eye) < 1e-6f) return false;
+    float b[3][3];
+    for (int k = 0; k < 3; ++k) for (int i = 0; i < 3; ++i) b[k][i] = v[6 + k][i];
+    for (int k = 0; k < 3; ++k) if (std::fabs(dot3(b[k], b[k]) - 1.0f) > 1e-3f) return false;
+    if (std::fabs(dot3(b[0], b[1])) > 1e-3f || std::fabs(dot3(b[0], b[2])) > 1e-3f || std::fabs(dot3(b[1], b[2])) > 1e-3f) return false;
+    // The projection rows come and go with the draws the buffer is reused for; the first plausible scale is kept for the session, so
+    // the markers do not jump between two values.
+    static float cachedFy = 0.0f;
+    if (cachedFy == 0.0f && std::isfinite(v[0][1]) && v[0][1] > 0.5f && v[0][1] < 5.0f) cachedFy = v[0][1];
+    const float fy = cachedFy > 0.0f ? cachedFy : 0.57735027f;
+    for (int i = 0; i < 3; ++i) {
+        c.right[i] = b[0][i];
+        c.up[i] = b[1][i];
+        c.forward[i] = b[2][i];
+        c.eye[i] = eye[i];
+    }
+    c.fy = fy;
+    c.fx = aspect > 0.0f ? fy / aspect : fy;
+    c.cx = c.cy = 0.0f;
+    return true;
+}
+
+// The rows the older pieces (projectDirection, buildFrame) read, rebuilt from a Camera: clip = (fx right, fy up, forward) . v.
+inline void rowsFromCamera(const Camera& c, float rows[6][4]) {
+    for (int k = 0; k < 6; ++k) for (int i = 0; i < 4; ++i) rows[k][i] = 0.0f;
+    for (int k = 0; k < 3; ++k) {
+        rows[k][0] = c.fx * c.right[k];
+        rows[k][1] = c.fy * c.up[k];
+        rows[k][3] = c.forward[k];
+    }
+    for (int k = 0; k < 3; ++k) rows[5][k] = c.eye[k];
 }
 
 // ---- quaternions -----------------------------------------------------------------------------------------------------------------------
@@ -242,47 +287,143 @@ struct EyeSpeed {
 // The eye over the last `window` seconds: velocity = (newest - oldest) / their time apart. ED-UP's exporter averaged over 0.5 s
 // too, because single frames' steps swing about 2x. A step faster than kJumpSpeed (a coordinate re-anchor) starts the window again.
 struct Velocity {
-    static constexpr int kCap = 128;
+    static constexpr int kCap = 192;
     static constexpr double kJumpSpeed = 5000.0;
+    // No ship in normal space reaches this (the game's fastest is a fraction of it): a step faster is two different views
+    // paired, or a bad sample. Such a step is dropped, not added: one bad sample must not cancel the median to zero and
+    // read as "not moving" (trace 2026-12-11), and it must not empty the window either.
+    static constexpr float kMaxStepSpeed = 1200.0f;
+    uint64_t rejected = 0;
     double window = 0.5;
+    // Per-sample velocity steps, not positions: the median of them is robust to the alternating samples of two nearby camera views,
+    // whose steps are huge and opposite (flown 2026-12-10: 783 m/s "speed" while hovering, the direction flipping every sample).
     double t[kCap];
-    float p[kCap][3];
+    float s[kCap][3];
+    float p_[kCap][3];                 // the eye of each sample, for the least-squares slope
     int head = 0, count = 0;
-    void reset() { head = count = 0; }
+    bool havePrev = false;
+    double prevT = 0;
+    float prevP[3] = {0, 0, 0};
+    void reset() { head = count = 0; havePrev = false; }
     void add(const float eye[3], double now) {
-        if (count) {
-            const int last = (head + kCap - 1) % kCap;
-            const double dt = now - t[last];
-            if (dt <= 0) return;
-            if (distance(eye, p[last]) / dt > kJumpSpeed) reset();
-        }
-        t[head] = now;
-        for (int i = 0; i < 3; ++i) p[head][i] = eye[i];
-        head = (head + 1) % kCap;
-        if (count < kCap) ++count;
-        while (count > 2) {                                  // drop what has left the window, keeping two samples at least
-            const int oldest = (head + kCap - count) % kCap;
-            if (now - t[oldest] <= window) break;
-            --count;
-        }
-    }
-    // The velocity (m/s, world) over the window (or the last `recent` seconds of it) and its span; false until a twentieth of a second is
-    // covered.
-    bool get(float v[3], double* span = nullptr, double recent = 0) const {
-        if (count < 2) return false;
-        const int newest = (head + kCap - 1) % kCap;
-        int oldest = (head + kCap - count) % kCap;
-        if (recent > 0) {
-            for (int k = count; k >= 2; --k) {                 // the oldest sample still within `recent` of the newest
-                const int i = (head + kCap - k) % kCap;
-                if (t[newest] - t[i] <= recent) { oldest = i; break; }
+        if (havePrev && now > prevT) {
+            const double dt = now - prevT;
+            float st[3];
+            for (int i = 0; i < 3; ++i) st[i] = static_cast<float>((eye[i] - prevP[i]) / dt);
+            const float speed = std::sqrt(dot3(st, st));
+            if (speed > kJumpSpeed) reset();                   // a coordinate re-anchor: start the window again
+            else if (speed > kMaxStepSpeed) ++rejected;        // not this ship: keep the window
+            else {
+                t[head] = now;
+                for (int i = 0; i < 3; ++i) { s[head][i] = st[i]; p_[head][i] = eye[i]; }
+                head = (head + 1) % kCap;
+                if (count < kCap) ++count;
+            }
+            while (count > 4) {                                // drop what has left the window, keeping a few samples
+                const int oldest = (head + kCap - count) % kCap;
+                if (now - t[oldest] <= window) break;
+                --count;
             }
         }
-        const double dt = t[newest] - t[oldest];
-        if (dt < 0.03) return false;
-        for (int i = 0; i < 3; ++i) v[i] = static_cast<float>((p[newest][i] - p[oldest][i]) / dt);
-        if (span) *span = dt;
+        for (int i = 0; i < 3; ++i) prevP[i] = eye[i];
+        prevT = now;
+        havePrev = true;
+    }
+    // The component-wise median of the steps over the window (or the last `recent` seconds of it); false until a few samples exist.
+    bool get(float v[3], double* span = nullptr, double recent = 0) const {
+        if (count < 3) return false;
+        const int newest = (head + kCap - 1) % kCap;
+        int n = 0;
+        const int keep = count < 96 ? count : 96;
+        for (int k = 1; k <= keep; ++k) {
+            const int i = (head + kCap - k) % kCap;
+            if (recent > 0 && t[newest] - t[i] > recent) break;
+            ++n;
+        }
+        if (n < 3) return false;
+        float buf[96];
+        for (int c = 0; c < 3; ++c) {
+            int m = 0;
+            for (int k = 1; k <= n; ++k) buf[m++] = s[(head + kCap - k) % kCap][c];
+            // insertion sort of at most 96 values
+            for (int i = 1; i < m; ++i) {
+                const float x = buf[i];
+                int j = i - 1;
+                while (j >= 0 && buf[j] > x) { buf[j + 1] = buf[j]; --j; }
+                buf[j + 1] = x;
+            }
+            v[c] = m % 2 ? buf[m / 2] : 0.5f * (buf[m / 2 - 1] + buf[m / 2]);
+        }
+        if (span) *span = t[newest] - t[(head + kCap - n) % kCap];
         return finite3(v);
+    }
+    // The least-squares slope of the eye against time over the window (or the last `recent` seconds): a median of steps is
+    // robust to a bad sample but each step carries the whole position noise over one frame, while the fit spreads it over the
+    // window. The direction of travel is what this is for; the median's magnitude stays the speed.
+    bool slope(float v[3], double recent = 0) const {
+        if (count < 3) return false;
+        const int newest = (head + kCap - 1) % kCap;
+        int n = 0;
+        const int keep = count < 96 ? count : 96;
+        for (int k = 1; k <= keep; ++k) {
+            const int i = (head + kCap - k) % kCap;
+            if (recent > 0 && t[newest] - t[i] > recent) break;
+            ++n;
+        }
+        if (n < 3) return false;
+        double tbar = 0.0, pbar[3] = {0.0, 0.0, 0.0};
+        for (int k = 1; k <= n; ++k) {
+            const int i = (head + kCap - k) % kCap;
+            tbar += t[i];
+            for (int c = 0; c < 3; ++c) pbar[c] += p_[i][c];
+        }
+        tbar /= n;
+        for (int c = 0; c < 3; ++c) pbar[c] /= n;
+        double stt = 0.0, stp[3] = {0.0, 0.0, 0.0};
+        for (int k = 1; k <= n; ++k) {
+            const int i = (head + kCap - k) % kCap;
+            const double dt = t[i] - tbar;
+            stt += dt * dt;
+            for (int c = 0; c < 3; ++c) stp[c] += dt * (p_[i][c] - pbar[c]);
+        }
+        if (!(stt > 1e-12)) return false;
+        for (int c = 0; c < 3; ++c) v[c] = static_cast<float>(stp[c] / stt);
+        return finite3(v);
+    }
+};
+
+// A short low-pass on the velocity's direction. The velocity is a median of per-frame steps, and its direction still moved up
+// to 14.5 degrees in one frame while the ship's own rotation moved 2.4 (trace 2026-12-11): the eye's noise, not the ship.
+// The magnitude is not touched (the speed has its own half-second average). A change too large to be the ship turning (dot
+// below cos 60 degrees) starts again rather than smearing a real jump.
+struct DirectionFilter {
+    static constexpr double kTau = 0.05;    // seconds
+    bool have = false;
+    float d[3] = {0, 0, 1};
+    double at = 0;
+    void reset() { have = false; }
+    bool update(const float v[3], double now, float out[3]) {
+        const float n = std::sqrt(dot3(v, v));
+        if (!(n > 1e-6f) || !finite3(v)) return false;
+        const float u[3] = {v[0] / n, v[1] / n, v[2] / n};
+        if (!have || now <= at || now - at > 0.25) {
+            for (int i = 0; i < 3; ++i) d[i] = u[i];
+            have = true;
+        } else {
+            if (dot3(d, u) < 0.5f) {                      // too far for one frame's turn: a new direction, not a smoother's job
+                for (int i = 0; i < 3; ++i) d[i] = u[i];
+            } else {
+                const float k = static_cast<float>(1.0 - std::exp(-(now - at) / kTau));
+                float m = 0;
+                for (int i = 0; i < 3; ++i) m += (d[i] += k * (u[i] - d[i])) * d[i];
+                m = std::sqrt(m);
+                if (!(m > 1e-6f)) return false;
+                for (int i = 0; i < 3; ++i) d[i] /= m;
+            }
+        }
+        at = now;
+        for (int i = 0; i < 3; ++i) out[i] = d[i];
+        return finite3(out);
     }
 };
 
@@ -741,10 +882,11 @@ struct CenterFit {
     int head = 0, count = 0;
     bool haveR = false;
     double r[3] = {0, 0, 0};
-    double k = 0.1;                         // how much each new fit moves the average
     uint64_t fits = 0, rejected = 0;
-    double minTurnDeg = 8.0;                // a window must turn this much to say where the centre is
-    void reset() { head = count = 0; }
+    uint64_t rejectedFew = 0, rejectedTurn = 0, rejectedSolve = 0, rejectedR = 0;
+    double minTurnDeg = 1.5;                // a window must turn this much to separate r from the centre's own travel
+    double maxR = 40.0;                     // metres; beyond this the fit is a bad solve, not a ship's cockpit
+    void reset() { head = count = 0; }      // n.b. r is a property of the ship and survives a reset of the window
     void add(double now, const float eye[3], const uint32_t quatBits[2]) {
         if (count) {                                   // a coordinate re-anchor (kilometres in a frame) starts the window again
             const int last = (head + kCap - 1) % kCap;
@@ -757,71 +899,126 @@ struct CenterFit {
         head = (head + 1) % kCap;
         if (count < kCap) ++count;
     }
-    static bool solve(double a[12][13]) {   // Gaussian elimination with partial pivoting on an augmented 12x13 matrix
-        for (int c = 0; c < 12; ++c) {
+    static bool solve6(double a[6][7], double out[6]) {  // Gaussian elimination with partial pivoting on a 6x7 augmented matrix
+        for (int c = 0; c < 6; ++c) {
             int p = c;
-            for (int i = c + 1; i < 12; ++i) if (std::fabs(a[i][c]) > std::fabs(a[p][c])) p = i;
-            if (std::fabs(a[p][c]) < 1e-9) return false;
-            if (p != c) for (int j = 0; j < 13; ++j) { const double tmp = a[c][j]; a[c][j] = a[p][j]; a[p][j] = tmp; }
-            for (int i = 0; i < 12; ++i) {
+            for (int i = c + 1; i < 6; ++i) if (std::fabs(a[i][c]) > std::fabs(a[p][c])) p = i;
+            if (std::fabs(a[p][c]) < 1e-12) return false;
+            if (p != c) for (int j = 0; j < 7; ++j) { const double tmp = a[c][j]; a[c][j] = a[p][j]; a[p][j] = tmp; }
+            for (int i = 0; i < 6; ++i) {
                 if (i == c) continue;
                 const double f = a[i][c] / a[c][c];
-                for (int j = c; j < 13; ++j) a[i][j] -= f * a[c][j];
+                for (int j = c; j < 7; ++j) a[i][j] -= f * a[c][j];
             }
         }
-        for (int i = 0; i < 12; ++i) a[i][12] /= a[i][i];
+        for (int i = 0; i < 6; ++i) out[i] = a[i][6] / a[i][i];
         return true;
     }
-    // Fit over the newest n samples; true (and the average moved) when the window turned enough and the fit is sane.
-    bool fit(int n = 30, double maxR = 60.0) {
+    static bool solve3(double a[3][4]) {    // Gaussian elimination with partial pivoting on a 3x4 augmented matrix
+        for (int c = 0; c < 3; ++c) {
+            int p = c;
+            for (int i = c + 1; i < 3; ++i) if (std::fabs(a[i][c]) > std::fabs(a[p][c])) p = i;
+            if (std::fabs(a[p][c]) < 1e-12) return false;
+            if (p != c) for (int j = 0; j < 4; ++j) { const double tmp = a[c][j]; a[c][j] = a[p][j]; a[p][j] = tmp; }
+            for (int i = 0; i < 3; ++i) {
+                if (i == c) continue;
+                const double f = a[i][c] / a[c][c];
+                for (int j = c; j < 4; ++j) a[i][j] -= f * a[c][j];
+            }
+        }
+        for (int i = 0; i < 3; ++i) a[i][3] /= a[i][i];
+        return true;
+    }
+    // Fit the eye's offset from the ship's rotation centre. In FA-off the ship keeps its world velocity V while it turns, and the
+    // eye (fixed in the cockpit) traces an arc: for each pair of samples, de/dt = (dR/dt) r + V, with r fixed in ship axes and V
+    // fixed in world. Subtract the means over the window to remove V, leaving a linear 3-unknown least-squares problem for r -- far
+    // better conditioned than solving for V, acceleration and r together (which wandered by 10+ m in flight).
+    //
+    // Once r is known the centre is eye - R r; its velocity is the true Newtonian velocity, which stays put in world as the ship
+    // rotates (the prograde marker stops following the cockpit). r only changes on a new fit; the average converges as fits grow.
+    bool fit(int n = 24) {
         if (count < n) return false;
-        const int newest = (head + kCap - 1) % kCap, oldest = (head + kCap - n) % kCap;
-        float fo[3], fn[3];
-        const float z[3] = {0, 0, 1}, y[3] = {0, 1, 0};
-        turn(q[oldest], z, fo);
-        turn(q[newest], z, fn);
-        float uo[3], un[3];
-        turn(q[oldest], y, uo);
-        turn(q[newest], y, un);
-        const double turned = angleDeg(fo, fn) > angleDeg(uo, un) ? angleDeg(fo, fn) : angleDeg(uo, un);
-        if (turned < minTurnDeg) return false;
-        const double t0 = t[(head + kCap - n / 2) % kCap];
-        const double* base = e[oldest];
-        double ata[12][13] = {};
-        for (int s = 0; s < n; ++s) {
-            const int i = (head + kCap - n + s) % kCap;
-            const double dt = t[i] - t0;
-            // Columns: C0 (3), V (3), A (3), r (3). Row for axis a: C0_a + V_a dt + A_a dt^2/2 + (R r)_a = e_a - base_a.
-            double rot[3][3];                         // R's columns: R applied to the unit axes
-            for (int k2 = 0; k2 < 3; ++k2) {
-                const float unit[3] = {k2 == 0 ? 1.f : 0.f, k2 == 1 ? 1.f : 0.f, k2 == 2 ? 1.f : 0.f};
-                float col[3];
-                turn(q[i], unit, col);
-                for (int a = 0; a < 3; ++a) rot[a][k2] = col[a];
-            }
-            for (int a = 0; a < 3; ++a) {
-                double row[13] = {};
-                row[a] = 1.0;
-                row[3 + a] = dt;
-                row[6 + a] = 0.5 * dt * dt;
-                for (int k2 = 0; k2 < 3; ++k2) row[9 + k2] = rot[a][k2];
-                row[12] = e[i][a] - base[a];
-                for (int u = 0; u < 12; ++u)
-                    for (int v = 0; v < 13; ++v) ata[u][v] += row[u] * row[v];
-            }
+        double w[kCap][3], M[kCap][3][3], wsum[3] = {}, Msum[3][3] = {}, turnTotal = 0.0, tsum = 0.0;
+    int m = 0;
+    for (int s = 1; s < n; ++s) {
+        const int i = (head + kCap - n + s - 1) % kCap;
+        const int j = (head + kCap - n + s) % kCap;
+        const double dt = t[j] - t[i];
+        if (!(dt > 0.001 && dt < 0.2)) continue;
+        float qa[4], qb[4];
+        for (int c = 0; c < 4; ++c) { qa[c] = q[i][c]; qb[c] = q[j][c]; }
+        if (qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3] < 0.0f)
+            for (int c = 0; c < 4; ++c) qb[c] = -qb[c];       // the same rotation, not the antipode
+        double dot = 0.0;
+        for (int c = 0; c < 4; ++c) dot += qa[c] * qb[c];
+        turnTotal += 2.0 * std::acos(std::max(-1.0, std::min(1.0, dot))) * (180.0 / 3.14159265358979323846);
+        for (int k2 = 0; k2 < 3; ++k2) {
+            const float unit[3] = {k2 == 0 ? 1.f : 0.f, k2 == 1 ? 1.f : 0.f, k2 == 2 ? 1.f : 0.f};
+            float ca[3], cb[3];
+            turn(qa, unit, ca);
+            turn(qb, unit, cb);
+            for (int a = 0; a < 3; ++a) { M[m][a][k2] = (cb[a] - ca[a]) / dt; Msum[a][k2] += M[m][a][k2]; }
         }
-        if (!solve(ata)) { ++rejected; return false; }
-        const double fr[3] = {ata[9][12], ata[10][12], ata[11][12]};
-        const double len = std::sqrt(fr[0] * fr[0] + fr[1] * fr[1] + fr[2] * fr[2]);
-        if (!std::isfinite(len) || len > maxR) { ++rejected; return false; }
-        if (!haveR) { for (int i = 0; i < 3; ++i) r[i] = fr[i]; haveR = true; }
-        else for (int i = 0; i < 3; ++i) r[i] += k * (fr[i] - r[i]);
-        ++fits;
-        return true;
+        for (int a = 0; a < 3; ++a) {
+            w[m][a] = (e[j][a] - e[i][a]) / dt;
+            wsum[a] += w[m][a];
+        }
+        tsum += (t[i] + t[j]) * 0.5;
+        ++m;
     }
-    // The centre for an eye and the ship's quaternion: e - R r (the eye itself until r is known).
+    if (m < 8) { ++rejected; ++rejectedFew; return false; }
+    if (turnTotal < minTurnDeg) { ++rejected; ++rejectedTurn; return false; }
+    const double tmid = tsum / m;
+    for (int a = 0; a < 3; ++a) wsum[a] /= m;
+    for (int a = 0; a < 3; ++a) for (int b = 0; b < 3; ++b) Msum[a][b] /= m;
+    // Normal equations for six unknowns: r[3] (the eye's offset) and A[3] (the centre's acceleration over the window).
+    // y = w - wbar - A tau = (M - Mbar) r; tau is the sample time from the window's middle. C0 and V drop out
+    // by differencing, so the system is far better conditioned than a direct 12-unknown fit.
+    double G[6][7] = {};
+    // Re-run the pairs to get their midpoints (the first pass needed only the means).
+    int p = 0;
+    for (int s = 1; s < n; ++s) {
+        const int i = (head + kCap - n + s - 1) % kCap;
+        const int j = (head + kCap - n + s) % kCap;
+        const double dt = t[j] - t[i];
+        if (!(dt > 0.001 && dt < 0.2)) continue;
+        const double tau = (t[i] + t[j]) * 0.5 - tmid;
+        for (int a = 0; a < 3; ++a) {
+            const double y = w[p][a] - wsum[a];
+            for (int b = 0; b < 3; ++b) {
+                const double db = M[p][a][b] - Msum[a][b];
+                G[b][6] += db * y;
+                for (int c = 0; c < 3; ++c) G[b][c] += db * (M[p][a][c] - Msum[a][c]);
+                G[b][3 + a] += db * tau;                 // acceleration A[a] couples into this row
+                G[3 + a][b] += db * tau;
+            }
+            G[3 + a][6] += tau * y;
+            G[3 + a][3 + a] += tau * tau;
+        }
+        ++p;
+    }
+    double sol[6];
+    {
+        double aug[6][7];
+        for (int i = 0; i < 6; ++i) for (int j = 0; j < 7; ++j) aug[i][j] = G[i][j];
+        if (!solve6(aug, sol)) { ++rejected; ++rejectedSolve; return false; }
+    }
+    double cand[3];
+    for (int b = 0; b < 3; ++b) cand[b] = sol[b];
+    const double len = std::sqrt(cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2]);
+    if (!std::isfinite(len) || len > maxR) { ++rejected; ++rejectedR; return false; }
+    if (haveR && std::sqrt((cand[0]-r[0])*(cand[0]-r[0]) + (cand[1]-r[1])*(cand[1]-r[1]) + (cand[2]-r[2])*(cand[2]-r[2])) > maxR) {
+        ++rejected; ++rejectedR; return false;       // a different ship: not this one's offset, do not drag the learned one
+    }
+    const double weight = 1.0 / (static_cast<double>(fits) + 1.0);
+    if (!haveR) { for (int b = 0; b < 3; ++b) r[b] = cand[b]; haveR = true; }
+    else for (int b = 0; b < 3; ++b) r[b] += weight * (cand[b] - r[b]);
+    ++fits;
+    return true;
+}
+    // The centre for an eye and the ship's quaternion: eye - R r. Until the fit has enough turns, the eye itself (no correction).
     void center(const float eye[3], const uint32_t quatBits[2], float out[3]) const {
-        if (!haveR) { for (int i = 0; i < 3; ++i) out[i] = eye[i]; return; }
+        if (!haveR || fits < 2) { for (int i = 0; i < 3; ++i) out[i] = eye[i]; return; }
         float qq[4], rr[3] = {static_cast<float>(r[0]), static_cast<float>(r[1]), static_cast<float>(r[2])}, w[3];
         unpackQuat(quatBits, qq);
         turn(qq, rr, w);
@@ -854,6 +1051,9 @@ struct Frame {
 static_assert(sizeof(Frame) == 192, "the shared frame is 192 bytes");
 static_assert(offsetof(Frame, view) == 64 && offsetof(Frame, shipDirection) == 80 && offsetof(Frame, projection) == 160, "EIV1 v2 layout");
 
+// The direction's point on screen, moved to the screen's edge along the same ray when it would land
+// outside: the marker then slides along the edge instead of vanishing (the plugin resets its smoother
+// when a marker goes invalid, so a vanish-and-return is a hard flash, not a smooth move).
 inline bool projectDirection(const float rows[6][4], const float v[3], float& u, float& w) {
     const float cx = rows[0][0] * v[0] + rows[1][0] * v[1] + rows[2][0] * v[2];
     const float cy = rows[0][1] * v[0] + rows[1][1] * v[1] + rows[2][1] * v[2];
@@ -861,8 +1061,22 @@ inline bool projectDirection(const float rows[6][4], const float v[3], float& u,
     if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cw) || cw <= 0.0f) return false;
     u = (cx / cw) * 0.5f + 0.5f;
     w = 0.5f - (cy / cw) * 0.5f;
-    return std::isfinite(u) && std::isfinite(w);
+    if (!std::isfinite(u) || !std::isfinite(w)) return false;
+    if (u < 0.0f || u > 1.0f || w < 0.0f || w > 1.0f) {
+        const float du = u - 0.5f, dv = w - 0.5f;
+        const float sx = du != 0.0f ? 0.5f / std::fabs(du) : 1e30f;
+        const float sy = dv != 0.0f ? 0.5f / std::fabs(dv) : 1e30f;
+        const float s = sx < sy ? sx : sy;
+        u = 0.5f + du * s;
+        w = 0.5f + dv * s;
+    }
+    return true;
 }
+
+// A marker is drawn only where it lands on the screen. A direction almost in the camera's plane projects to hundreds of
+// screen widths (the trace of 2026-12-11 had 473); the plugin clamps such a point to the edge, where it sticks until the
+// direction swings back. Off screen is better told as "no marker".
+inline bool onScreen(float u, float v) { return u >= 0.0f && u <= 1.0f && v >= 0.0f && v <= 1.0f; }
 
 // One frame from the camera, the velocity (if known) and the ship's quaternion (if known). Below minSpeed the ship counts as
 // stationary: speed 0 and no direction, as ED-UP's exporter did.
@@ -895,9 +1109,9 @@ inline Frame buildFrame(const float rows[6][4], const Camera& cam, bool haveVelo
     f.speed = speed;
     const float d[3] = {vel[0] / speed, vel[1] / speed, vel[2] / speed};
     const float r[3] = {-d[0], -d[1], -d[2]};
-    if (projectDirection(rows, d, f.progradeU, f.progradeV)) f.flags |= kFlagPrograde;
+    if (projectDirection(rows, d, f.progradeU, f.progradeV) && onScreen(f.progradeU, f.progradeV)) f.flags |= kFlagPrograde;
     else f.progradeU = f.progradeV = 0;
-    if (projectDirection(rows, r, f.retrogradeU, f.retrogradeV)) f.flags |= kFlagRetrograde;
+    if (projectDirection(rows, r, f.retrogradeU, f.retrogradeV) && onScreen(f.retrogradeU, f.retrogradeV)) f.flags |= kFlagRetrograde;
     else f.retrogradeU = f.retrogradeV = 0;
     f.view[0] = dot3(d, cam.right);
     f.view[1] = dot3(d, cam.up);
