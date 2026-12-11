@@ -782,15 +782,24 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     if (pick >= 0) {
         g_ship.steady.note(c.forward, q);
         if (pick == 2) ++g_predictedFrames;   // pick 3 (held swing) is counted where it is made
-        g_center.add(now, c.eye, q);
-        g_center.fit();
-        // Logged only, not applied (flown 2026-12-05): over half-second windows the fit wandered by 10 m and more from one to the
-        // next (thrust and the short turns make it ill-conditioned) and the arrow shook worse than with the eye's own velocity.
-        if (g_cfg.useCentre) g_center.center(c.eye, q, track);
-    } else {
-        g_offset.reset();
-        g_center.reset();
     }
+    // The centre fit only needs the ship's rotation. The camera is rigidly attached (flown 2026-12-11: ship forward and camera
+    // forward within 0.3 deg median, 8 deg p99), and its axes are present on the very first camera sample, unlike the pool's
+    // quaternion which can be missing for minutes (a settlement, supercruise, or before the pool group is learned). Use the
+    // camera-derived quaternion until the pool's is available, so the offset is learned on the first turn instead of later.
+    uint32_t fitQ[2];
+    if (pick >= 0) {
+        fitQ[0] = g_ship.quat[0]; fitQ[1] = g_ship.quat[1];
+    } else {
+        float cq[4];
+        cameraQuat(c, cq);
+        fv::packQuat(cq, fitQ);
+    }
+    g_center.add(now, c.eye, fitQ);
+    g_center.fit();
+    // Apply the learned offset whenever it exists, even on frames with no pool quaternion (the camera quaternion then stands in).
+    if (g_cfg.useCentre) g_center.center(c.eye, fitQ, track);
+    else g_offset.reset();
     g_velocity.add(track, now);
     if (g_cfg.publish) {
         openShared();
