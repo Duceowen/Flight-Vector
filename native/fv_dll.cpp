@@ -811,7 +811,10 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         // missing velocity as "not moving" and dropped the arrow and markers. Coast on the last good velocity for 0.1 s;
         // a real stop still reads as one, because the coast expires.
         const float speedNow = std::sqrt(fv::dot3(v, v));
-        if ((!haveVel || speedNow < 5.0f) && g_lastGoodVelAt > 0 && now - g_lastGoodVelAt < 0.1 &&
+        // A data freeze (the game stops updating the camera for ~0.4 s: identical eye and quaternion, step 0) is not a stop.
+        // Coast longer through a freeze, briefly for an ordinary gap; a real deceleration still shows moving eye samples.
+        const double coastFor = stepSpeed < 0.01f ? 0.8 : 0.15;
+        if ((!haveVel || speedNow < 5.0f) && g_lastGoodVelAt > 0 && now - g_lastGoodVelAt < coastFor &&
             std::sqrt(fv::dot3(g_lastGoodVel, g_lastGoodVel)) > 30.0f) {
             for (int i = 0; i < 3; ++i) v[i] = g_lastGoodVel[i];
             haveVel = true;
