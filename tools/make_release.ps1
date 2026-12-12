@@ -10,7 +10,9 @@ Write-Host "Flight Vector $Version release"
 Write-Host ""
 Write-Host "1. Building the DLL (native\build.cmd)..."
 $env:FV_NOPAUSE = "1"
-& cmd /c "`"$(Join-Path $Repo 'native\build.cmd')`""
+# Invoke the .cmd directly: a bare `cmd` can resolve to a Unix shim earlier on PATH (e.g. Miniforge's usr\bin\cmd),
+# which hangs or fails instead of running the batch file. PowerShell runs .cmd files itself.
+& (Join-Path $Repo 'native\build.cmd')
 if ($LASTEXITCODE -ne 0) { throw "The DLL build failed; see native\build_standalone.log." }
 $dll = Join-Path $Repo "native\build\d3d11_flightvector.dll"
 if (-not (Test-Path -LiteralPath $dll)) { throw "No DLL at $dll." }
