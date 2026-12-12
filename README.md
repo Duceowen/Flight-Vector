@@ -380,7 +380,10 @@ and ship rotations and file paths on your PC (the game folder), nothing else.
 
 ## Known limitations
 
-- **Needs ED-UP.** The DLL is only loaded through ED-UP's chain.
+- **Needs ED-UP** (as shipped). The installer wires the DLL into ED-UP's chain, which is the supported and tested setup.
+  The DLL itself contains no ED-UP code and could in principle be used as the game's `d3d11.dll` instead (set `[chain]
+  next_dll` to whatever ED-UP or EDHM loaded before, or leave it empty for Windows' own d3d11.dll). That route is
+  **experimental and untested**, is not what the installer does, and needs you to manage the DLL chain by hand.
 - **No VR.** The indicator is drawn on the desktop monitor.
 - **Borderless or windowed only.** Exclusive full screen hides the indicator window.
 - **Very fast rolls and pitches, and hard braking after a boost,** can still cause a little jitter or a brief dropout.
