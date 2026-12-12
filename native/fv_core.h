@@ -883,7 +883,7 @@ struct CenterFit {
     bool haveR = false;
     double r[3] = {0, 0, 0};
     uint64_t fits = 0, rejected = 0;
-    uint64_t rejectedFew = 0, rejectedTurn = 0, rejectedSolve = 0, rejectedR = 0;
+    uint64_t rejectedFew = 0, rejectedTurn = 0, rejectedSolve = 0, rejectedR = 0, stray = 0;
     double minTurnDeg = 1.5;                // a window must turn this much to separate r from the centre's own travel
     double maxR = 40.0;                     // metres; beyond this the fit is a bad solve, not a ship's cockpit
     void reset() { head = count = 0; }      // n.b. r is a property of the ship and survives a reset of the window
@@ -1010,9 +1010,27 @@ struct CenterFit {
     if (haveR && std::sqrt((cand[0]-r[0])*(cand[0]-r[0]) + (cand[1]-r[1])*(cand[1]-r[1]) + (cand[2]-r[2])*(cand[2]-r[2])) > maxR) {
         ++rejected; ++rejectedR; return false;       // a different ship: not this one's offset, do not drag the learned one
     }
-    const double weight = 1.0 / (static_cast<double>(fits) + 1.0);
-    if (!haveR) { for (int b = 0; b < 3; ++b) r[b] = cand[b]; haveR = true; }
-    else for (int b = 0; b < 3; ++b) r[b] += weight * (cand[b] - r[b]);
+    // The offset is a property of the ship, not a running average: once a few fits agree, lock it. A loose 40 m bound let
+    // later fits drag the centre from (8,-16,10) to (-11,-2,-3) mid-flight (log 2026-12-11), swinging the velocity with it.
+    // Accept a new value only while learning, or when several consecutive fits say the ship really changed (a large,
+    // consistent disagreement), not one noisy fit.
+    if (!haveR) {
+        for (int b = 0; b < 3; ++b) r[b] = cand[b];
+        haveR = true;
+        stray = 0;
+    } else {
+        const double diff = std::sqrt((cand[0]-r[0])*(cand[0]-r[0]) + (cand[1]-r[1])*(cand[1]-r[1]) + (cand[2]-r[2])*(cand[2]-r[2]));
+        if (diff < 2.0) {
+            if (fits < 8) {                       // still learning: tighten the average, then freeze
+                const double weight = 1.0 / (static_cast<double>(fits) + 1.0);
+                for (int b = 0; b < 3; ++b) r[b] += weight * (cand[b] - r[b]);
+            }
+            stray = 0;
+        } else if (++stray >= 6) {                // six fits in a row: a different ship, start learning it
+            for (int b = 0; b < 3; ++b) r[b] = cand[b];
+            stray = 0;
+        }
+    }
     ++fits;
     return true;
 }
@@ -1051,9 +1069,9 @@ struct Frame {
 static_assert(sizeof(Frame) == 192, "the shared frame is 192 bytes");
 static_assert(offsetof(Frame, view) == 64 && offsetof(Frame, shipDirection) == 80 && offsetof(Frame, projection) == 160, "EIV1 v2 layout");
 
-// The direction's point on screen, moved to the screen's edge along the same ray when it would land
-// outside: the marker then slides along the edge instead of vanishing (the plugin resets its smoother
-// when a marker goes invalid, so a vanish-and-return is a hard flash, not a smooth move).
+// The direction's point on screen. No marker is drawn outside the view (the marker is one end of the velocity line, and a
+// pinned edge point reads as a direction the ship is not travelling). The plugin resets its marker smoother when a marker
+// goes invalid, so the wish is to see none when it is off screen, not a clamped one.
 inline bool projectDirection(const float rows[6][4], const float v[3], float& u, float& w) {
     const float cx = rows[0][0] * v[0] + rows[1][0] * v[1] + rows[2][0] * v[2];
     const float cy = rows[0][1] * v[0] + rows[1][1] * v[1] + rows[2][1] * v[2];
@@ -1061,16 +1079,7 @@ inline bool projectDirection(const float rows[6][4], const float v[3], float& u,
     if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cw) || cw <= 0.0f) return false;
     u = (cx / cw) * 0.5f + 0.5f;
     w = 0.5f - (cy / cw) * 0.5f;
-    if (!std::isfinite(u) || !std::isfinite(w)) return false;
-    if (u < 0.0f || u > 1.0f || w < 0.0f || w > 1.0f) {
-        const float du = u - 0.5f, dv = w - 0.5f;
-        const float sx = du != 0.0f ? 0.5f / std::fabs(du) : 1e30f;
-        const float sy = dv != 0.0f ? 0.5f / std::fabs(dv) : 1e30f;
-        const float s = sx < sy ? sx : sy;
-        u = 0.5f + du * s;
-        w = 0.5f + dv * s;
-    }
-    return true;
+    return std::isfinite(u) && std::isfinite(w) && u >= 0.0f && u <= 1.0f && w >= 0.0f && w <= 1.0f;
 }
 
 // A marker is drawn only where it lands on the screen. A direction almost in the camera's plane projects to hundreds of
@@ -1081,7 +1090,7 @@ inline bool onScreen(float u, float v) { return u >= 0.0f && u <= 1.0f && v >= 0
 // One frame from the camera, the velocity (if known) and the ship's quaternion (if known). Below minSpeed the ship counts as
 // stationary: speed 0 and no direction, as ED-UP's exporter did.
 inline Frame buildFrame(const float rows[6][4], const Camera& cam, bool haveVelocity, const float vel[3], bool haveShip,
-                        const uint32_t shipQuat[2], uint64_t frameNo, uint64_t timestampUs, float minSpeed = 0.5f) {
+                        const uint32_t shipQuat[2], uint64_t frameNo, uint64_t timestampUs, float minSpeed = 0.1f) {
     Frame f{};
     f.magic = kMagic;
     f.version = kVersion;

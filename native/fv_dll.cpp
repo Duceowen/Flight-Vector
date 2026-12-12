@@ -672,7 +672,7 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     // A gap (alt-tab, a menu, a stalled frame): the pool, the sway and the velocity window all predate it, and carrying the rotation
     // on across it put the arrow in the wrong place when the game came back (trace 2026-12-11: pool ages of seconds to 25 s). Forget
     // them and re-learn from the next real frame; the camera's learned place in the ship is a property of the ship and stays.
-    if (g_prevCamAt > 0 && now - g_prevCamAt > 0.25) {
+    if (g_prevCamAt > 0 && now - g_prevCamAt > 3.0) {
         const double gap = now - g_prevCamAt;
         g_ship.valid = false;
         g_ship.havePrevQ = false;
@@ -680,9 +680,10 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         g_ship.count = 0;
         g_offset.reset();
         g_center.reset();
+        // Keep the last good velocity and its timestamp: a brief camera stall while flying fast (log 2026-12-12: five
+        // one-second gaps in a row) is not a stop, and clearing the coast here made the plugin hide the arrow at speed.
         g_velocity.reset();
         g_dirFilter.reset();
-        g_lastGoodVelAt = 0;
         g_havePrevEye = false;
         g_lastSwayAt = 0;
         g_nCands = 0;
@@ -818,11 +819,12 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         }
         // A reset (a re-anchor, a view pair too far apart) empties the window for a few frames, and the plugin read the
         // missing velocity as "not moving" and dropped the arrow and markers. Coast on the last good velocity for 0.1 s;
-        // a real stop still reads as one, because the coast expires.
+        // A window reset after a boost (a step over kMaxStepSpeed) publishes speed 0, which the plugin's deadzone hides as a
+        // lost ship (log 2026-12-12: 300+ below-deadzone frames in 5 s while the game was in flight). The last good velocity is
+        // still what the ship was doing a moment ago; coast on it until real samples return. A genuine full stop is caught by
+        // the plugin's own deadzone, which is what the user configures.
         const float speedNow = std::sqrt(fv::dot3(v, v));
-        // A data freeze (the game stops updating the camera for ~0.4 s: identical eye and quaternion, step 0) is not a stop.
-        // Coast longer through a freeze, briefly for an ordinary gap; a real deceleration still shows moving eye samples.
-        const double coastFor = stepSpeed < 0.01f ? 0.8 : 0.15;
+        const double coastFor = 2.0;
         if ((!haveVel || speedNow < 5.0f) && g_lastGoodVelAt > 0 && now - g_lastGoodVelAt < coastFor &&
             std::sqrt(fv::dot3(g_lastGoodVel, g_lastGoodVel)) > 30.0f) {
             for (int i = 0; i < 3; ++i) v[i] = g_lastGoodVel[i];

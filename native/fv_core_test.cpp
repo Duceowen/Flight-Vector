@@ -252,16 +252,15 @@ void frameTests() {
     check(closeTo(fr.shipDirection[2], 1.0f, 2e-3f), "in the ship's axes the travel is straight ahead");
     check(!(fr.flags & fv::kFlagPrograde) && (fr.flags & fv::kFlagShipPose) && (fr.flags & fv::kFlagShipDirection),
           "no prograde marker for travel at 90 degrees; the ship pose is published");
-    const float slow[3] = {0.1f, 0, 0};
+    const float slow[3] = {0.05f, 0, 0};
     const fv::Frame st = fv::buildFrame(rows, cam, true, slow, false, qb, 8, 1000);
-    check((st.flags & fv::kFlagVelocity) && st.speed == 0.0f && !(st.flags & fv::kFlagViewDirection), "below 0.5 m/s: stationary");
+    check((st.flags & fv::kFlagVelocity) && st.speed == 0.0f && !(st.flags & fv::kFlagViewDirection), "below 0.1 m/s: stationary");
     // A direction almost in the camera's plane projects far off screen: it is clamped to the edge, not dropped (a dropped marker
-    // resets the plugin's smoother and flashes), and the retrograde, behind the camera, is still dropped.
+    // A direction that projects outside the view gets no marker (the end of the vector is off screen), behind the camera too.
     const float flatVel[3] = {100.0f, 0.0f, 0.01f};
     const fv::Frame e = fv::buildFrame(rows, cam, true, flatVel, false, qb, 9, 1000);
-    check((e.flags & fv::kFlagVelocity) && (e.flags & fv::kFlagPrograde) && e.progradeU >= 0.0f && e.progradeU <= 1.0f &&
-          e.progradeV >= 0.0f && e.progradeV <= 1.0f && !(e.flags & fv::kFlagRetrograde),
-          "a marker past the edge is clamped to it; one behind the camera is dropped");
+    check((e.flags & fv::kFlagVelocity) && !(e.flags & fv::kFlagPrograde) && !(e.flags & fv::kFlagRetrograde),
+          "a marker past the edge is hidden; one behind the camera is hidden too");
 }
 
 void directionFilterTests() {
