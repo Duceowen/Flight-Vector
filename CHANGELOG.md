@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.2
+
+- **Flight assist off:** the direction of travel is now corrected for the cockpit's swing around the ship's centre. The
+  DLL learns the eye's offset from the turning centre and holds it steady, so prograde/retrograde and the arrow keep
+  pointing along your real momentum instead of following the cockpit as you rotate. It locks on the first turn instead of
+  needing a long wait for the ship's pose data.
+- **Velocity** is now a least-squares fit over the recent camera positions (with a median for the speed) and a short
+  direction filter: much less jitter, especially while turning.
+- **Markers** are no longer pinned to the screen edge: when the direction is off screen the marker is hidden, so it always
+  marks the real end of the velocity line.
+- Holds the last good velocity briefly through a camera stall or a hard deceleration, so the indicator no longer vanishes
+  for seconds when boosting, slowing down, or after alt-tab.
+- A few small dropouts and a little jitter can remain in extreme manoeuvres; the plugin's **Smoothing** setting helps.
+
 ## 0.1.1
 
 - Fixed: the indicator was hidden in ship-launched vessels such as the Nomad (the game flags them as SRVs). It now hides

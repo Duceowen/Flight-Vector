@@ -18,7 +18,7 @@ It is an unofficial fan-made tool, in two parts: a small DLL that runs inside th
 
 *The round heading arrow over the ship hologram (lower right), here with a green HUD colour scheme.*
 
-> Status: **0.1.1.** It works well in testing, but it is new: read the
+> Status: **0.1.2.** It works well in testing, but it is new: read the
 > [known limitations](#known-limitations) and keep the uninstaller handy.
 
 ---
@@ -65,7 +65,7 @@ instead if you prefer (outlines only).
 ## Install with the installer (recommended)
 
 1. **Install ED-UP and EDMC first**, and start the game once with ED-UP so it writes its settings. Then **close the game**.
-2. **Download** `FlightVector-0.1.1.zip` from the [Releases](../../releases) page and **extract it** somewhere (your Downloads
+2. **Download** `FlightVector-0.1.2.zip` from the [Releases](../../releases) page and **extract it** somewhere (your Downloads
    folder is fine). Don't run it from inside the zip.
 3. **Double-click `Install.cmd`.** It opens a window and:
    - finds your game folder (Steam, Epic or Frontier launcher; if it finds more than one it asks which, and if it finds none
@@ -180,7 +180,7 @@ whatever was there) exactly as ED-UP did before.
 
 Start the game and fly in normal space. The arrow appears beside your ship's hologram (lower right of the cockpit view).
 If it doesn't, see [Troubleshooting](#troubleshooting). The game folder now has a `flight_vector_logs` folder; the newest
-`fv_*.log` in it should start with `Flight Vector 0.1.1 started`.
+`fv_*.log` in it should start with `Flight Vector 0.1.2 started`.
 
 ---
 
@@ -195,7 +195,11 @@ If it doesn't, see [Troubleshooting](#troubleshooting). The game folder now has 
   screen (into the distance) is straight ahead; tilted left or right means you are sliding that way; pointing at you means you
   are moving backwards. Green: speeding up. Red: slowing down. Your chosen colour (Elite orange by default): steady.
 - **Reading the markers:** the circle with three ticks is where you are going. The circle with an X is where you came from;
-  turn to put it on your nose and thrust to stop.
+  turn to put it on your nose and thrust to stop. They mark the ends of your direction-of-travel line: when that direction
+  points off screen the marker is hidden rather than stuck at the edge, so a marker you can see is a true position.
+- **Flight assist off:** the indicator follows your actual momentum, not your nose. When you rotate without thrusting, the
+  marker stays where it is in the world (it slides across the screen as the cockpit turns). When you thrust, it moves
+  towards the new direction, which is real Newtonian motion.
 - **The cockpit sways** when you manoeuvre (the HUD and hologram move on screen). With placement "On the hologram" the
   arrow follows that sway so it stays on the hologram.
 
@@ -269,12 +273,15 @@ hologram on a 21:9 screen; on 16:9 you may want to nudge it with the sliders and
 **The DLL** (`d3d11_flightvector.dll`) is loaded by ED-UP when the game starts. It watches a few Direct3D 11 calls (the ones
 the game uses to send data to the graphics card) and reads, without changing anything:
 
-- **The camera**: the game sends its camera position and orientation to the GPU every frame. Comparing the camera's
-  position from frame to frame gives the ship's velocity: its speed and the direction it is really moving.
-- **The ship's rotation**: every part of the ship drawn near the camera carries a rotation. The ship's own rigid parts (the
-  cockpit and hull, 20-35 of them) share exactly one rotation, which is the ship's. Weapons and other moving parts have their
-  own and are told apart. With the ship's rotation the DLL expresses the velocity in the ship's own terms (ahead, left, up),
-  and works out how far the cockpit camera has swayed from its usual place.
+- **The camera**: the game sends its camera position and orientation to the GPU every frame. Fitting the camera's position
+  over the last fraction of a second gives the ship's velocity: speed and the direction it is really moving. A short filter
+  smooths the direction so it doesn't jitter frame to frame.
+- **Flight assist off (the turning centre)**: the camera sits in the cockpit, a few metres from the ship's centre, so when
+  the ship turns the camera swings on an arc and its raw motion is not the ship's travel direction. The DLL learns where
+  that centre is by watching how the camera and ship rotate together, then subtracts the swing. The offset is learned once
+  and held steady, so in FA-off the indicator keeps pointing along your momentum while you rotate. The ship's rotation
+  comes from the rotation shared by its rigid parts near the camera; if those parts are briefly unavailable (for example
+  at a settlement) the camera's own axes stand in.
 
 To see those calls it hooks five Direct3D 11 functions (with MinHook); each hook reads the data and then calls the original
 unchanged. It hands the result to the plugin through a small block of shared memory, once a frame. It never changes what the
@@ -345,8 +352,9 @@ before (for EDHM usually `d3d11_edhm.dll`). Fix it there and restart the game.
 **The game will not start, or crashes at start.** Set ED-UP's `real_dll` back (see [Uninstall](#uninstall), by hand, step 2):
 that takes Flight Vector out completely. Please report it with the newest `fv_*.log` and ED-UP's log.
 
-**The arrow jitters or drifts a little in very fast rolls.** Some of this remains in extreme manoeuvres. A higher
-**Smoothing** helps, as does **Fixed** placement (no sway following).
+**The arrow jitters or vanishes briefly in very fast rolls or when slowing down from a boost.** Some of this remains in
+extreme manoeuvres. A higher **Smoothing** helps, as does **Fixed** placement (no sway following). If it disappears while
+you are genuinely moving slowly, lower or clear **Hide below this speed** in the options.
 
 **The arrow sits in the wrong place.** Use the sliders with **Show the arrow for 20 s**, or **Put it back on the hologram**.
 
@@ -375,9 +383,11 @@ and ship rotations and file paths on your PC (the game folder), nothing else.
 - **Needs ED-UP.** The DLL is only loaded through ED-UP's chain.
 - **No VR.** The indicator is drawn on the desktop monitor.
 - **Borderless or windowed only.** Exclusive full screen hides the indicator window.
-- **Very fast rolls and pitches** can still make the arrow wobble briefly.
-- **The ship's motion is measured from the camera,** so in a hard pitch the camera's swing about the ship's centre can bend
-  the direction a little.
+- **Very fast rolls and pitches, and hard braking after a boost,** can still cause a little jitter or a brief dropout.
+  A higher **Smoothing** helps.
+- **The turning centre is learned from motion**: in FA-off the direction can follow the cockpit until the first turn has
+  given the fit enough data (usually a second or two). After that it stays locked.
+- **Markers are hidden when off screen** by design — they are only drawn where the direction actually falls in view.
 - **One monitor:** the indicator follows the game window wherever it is, but it has only been tested on a single monitor.
 - **The defaults** are set for the hologram's place in a 21:9 cockpit view; other aspect ratios may need a nudge.
 - **Not yet:** a direction relative to a target or station, and an attitude indicator (horizon ball) for planets. Both are
