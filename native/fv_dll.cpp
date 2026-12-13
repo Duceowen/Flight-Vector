@@ -145,6 +145,7 @@ struct Config {
     bool trace = false;               // [probe] trace: write fv_trace_*.csv (a per-frame record for troubleshooting; off by default)
     bool cameraAsShip = true;         // [probe] camera_as_ship: the cockpit camera's own axes stand in for the ship's rotation
     bool renderdocWatch = false;      // [probe] renderdoc_watch: a capture_now file in flight_vector_logs triggers a RenderDoc capture
+    bool clipRows = true;             // [probe] camera_rows: clip (rows 269..274, build 337337's clip matrix) or axes (rows 274..278, the old reader)
     double fovDeg = 0.0;              // [probe] fov: the cockpit's vertical field of view in degrees; 0 = read Elite's Settings.xml <FOV>
     const char* fovFrom = "none";
 } g_cfg;
@@ -197,6 +198,8 @@ void readConfig() {
     g_cfg.trace = GetPrivateProfileIntW(L"probe", L"trace", 0, ini.c_str()) != 0;
     g_cfg.cameraAsShip = GetPrivateProfileIntW(L"probe", L"camera_as_ship", 1, ini.c_str()) != 0;
     g_cfg.renderdocWatch = GetPrivateProfileIntW(L"probe", L"renderdoc_watch", 0, ini.c_str()) != 0;
+    GetPrivateProfileStringW(L"probe", L"camera_rows", L"clip", v, MAX_PATH, ini.c_str());
+    g_cfg.clipRows = _wcsicmp(v, L"axes") != 0;
     GetPrivateProfileStringW(L"probe", L"fov", L"0", v, MAX_PATH, ini.c_str());
     g_cfg.fovDeg = _wtof(v);
     g_cfg.fovFrom = "flight_vector.ini";
@@ -289,8 +292,12 @@ BOOL CALLBACK initOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     logLine("Flight Vector %s started in %S (dir %S); publish=%s; ship parts looked for within %.1f m of the eye", FV_VERSION,
             exe, g_dir.c_str(), g_cfg.publish ? "on" : "off", g_cfg.maxDistance);
-    logLine("field of view: %.2f deg vertical from %s, scale %.4f; draws whose own scale differs by over 5%% are not the cockpit camera",
-            g_cfg.fovDeg, g_cfg.fovFrom, g_expectFy);
+    if (g_cfg.clipRows)
+        logLine("camera: clip matrix rows 269..274 (build 337337); a draw whose aspect is not the window's (over 3%% off) is not the cockpit "
+                "camera; Elite's FOV setting %.2f deg (%s) is logged for comparison only", g_cfg.fovDeg, g_cfg.fovFrom);
+    else
+        logLine("camera: axes rows 274..278; field of view %.2f deg vertical from %s, scale %.4f; draws whose own scale differs by over 5%% "
+                "are not the cockpit camera", g_cfg.fovDeg, g_cfg.fovFrom, g_expectFy);
     loadNext();
     if (g_cfg.renderdocWatch) std::thread(renderdocWatchLoop).detach();
     return TRUE;
@@ -569,8 +576,12 @@ void report(double now) {
                                         b.fy > 0 ? 2.0 * std::atan(1.0 / b.fy) * 57.29577951308232 : 0.0, static_cast<unsigned long long>(b.n));
             if (w > 0) used += static_cast<size_t>(w);
         }
-        logLine("  field of view: refused (another view's scale)=%llu, accepted with no scale of their own=%llu; scales seen:%s",
-                static_cast<unsigned long long>(g_fovRejected), static_cast<unsigned long long>(g_fovUnknown), text);
+        if (g_cfg.clipRows)
+            logLine("  view shape: refused (not the window's aspect)=%llu, refused (narrower cockpit pass)=%llu; vertical scales seen:%s",
+                    static_cast<unsigned long long>(g_fovRejected), static_cast<unsigned long long>(g_fovUnknown), text);
+        else
+            logLine("  field of view: refused (another view's scale)=%llu, accepted with no scale of their own=%llu; scales seen:%s",
+                    static_cast<unsigned long long>(g_fovRejected), static_cast<unsigned long long>(g_fovUnknown), text);
         g_fovRejected = g_fovUnknown = 0;
         for (FyBin& b : g_fyBins) b = FyBin{};
     }
@@ -611,20 +622,53 @@ void cameraQuat(const fv::Camera& c, float q[4]);
 
 void logAxis(const char* name, float x, float y, float z) { logLine("  %s=(%.4f,%.4f,%.4f)", name, x, y, z); }
 
-void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
-    if (available < fv::kViewEndBytes) return;
+// The camera from a scene buffer. aspect > 0 (the window's): also refuse a view of another shape (the square 90 degree reflection
+// passes around the ship share its eye). Counts what it refuses; true for the cockpit camera.
+bool readSceneCamera(const uint8_t* base, size_t available, float aspect, fv::Camera& c) {
+    if (g_cfg.clipRows) {
+        float r6[6][4];
+        if (available < fv::kClipEndBytes || !safeCopy(r6, base + fv::kClipFirstRow * 16, sizeof(r6))) return false;
+        if (!fv::readCamera(r6, c)) {
+            if (aspect > 0.0f) ++g_sceneRejected;          // (the pre-check outside the lock only touches the atomic counters)
+            g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        g_counters[cRowsGood].fetch_add(1, std::memory_order_relaxed);
+        if (aspect > 0.0f) {
+            noteFyScale(c.fy);
+            if (!(std::fabs(c.aspect() / aspect - 1.0f) < 0.03f)) { ++g_fovRejected; return false; }
+            // The cockpit pass draws the same camera again with x and y scaled about 1.23 (ED-UP's notes): same eye, same axes, a
+            // narrower view. Keep the widest scale seen in the last 2 s (the world camera's), so the markers do not jump between two.
+            static float widest = 0.0f;
+            static double widestAt = 0.0;
+            const double now = nowSeconds();
+            if (widest == 0.0f || now - widestAt > 2.0 || c.fy < widest * 0.98f) { widest = c.fy; widestAt = now; }
+            else if (c.fy <= widest * 1.02f) widestAt = now;
+            if (c.fy > widest * 1.1f) { ++g_fovUnknown; return false; }
+        }
+        return true;
+    }
     float v[fv::kViewRows][4];
-    if (!safeCopy(v, base + fv::kViewFirstRow * 16, sizeof(v))) return;
+    if (available < fv::kViewEndBytes || !safeCopy(v, base + fv::kViewFirstRow * 16, sizeof(v))) return false;
+    if (!fv::readCameraView(v, aspect > 0.0f ? aspect : 1.0f, c, g_expectFy)) {
+        if (aspect > 0.0f) ++g_sceneRejected;
+        g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    g_counters[cRowsGood].fetch_add(1, std::memory_order_relaxed);
+    if (aspect > 0.0f) {
+        noteFyScale(c.sampleFy);
+        if (g_expectFy > 0.0f && c.sampleFy > 0.0f && std::fabs(c.sampleFy / g_expectFy - 1.0f) > 0.05f) { ++g_fovRejected; return false; }
+        if (c.sampleFy == 0.0f) ++g_fovUnknown;
+    }
+    return true;
+}
+
+void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     const double now = nowSeconds();
     refreshAspect(now);
     fv::Camera c;
-    if (!fv::readCameraView(v, g_wantAspect, c, g_expectFy)) { ++g_sceneRejected; g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed); return; }
-    g_counters[cRowsGood].fetch_add(1, std::memory_order_relaxed);
-    noteFyScale(c.sampleFy);
-    // Not the cockpit camera: this draw carries its own vertical scale and it is not the game's FOV (the reflection passes around the
-    // ship are 90 degree views with the cockpit's eye; flown 2026-12-12 the "camera" froze in world or jumped by exactly 90 degrees).
-    if (g_expectFy > 0.0f && c.sampleFy > 0.0f && std::fabs(c.sampleFy / g_expectFy - 1.0f) > 0.05f) { ++g_fovRejected; return; }
-    if (c.sampleFy == 0.0f) ++g_fovUnknown;
+    if (!readSceneCamera(base, available, g_wantAspect, c)) return;
     // Axis mapping, re-read live from flight_vector.ini [probe] every 2 s, so which way is which can be settled without restarting.
     static int liveMap[4] = {-1, -1, -1, -1};
     static double mapAt = 0;
@@ -1222,13 +1266,9 @@ void noteBytes(ID3D11Resource* res, const ResInfo& info, const uint8_t* data, si
     if (info.kind == Kind::Scene) {
         if (byteOffset == 0) dumpConstantBuffer(res, info, data, bytes);
         // Most scene-sized constant buffers are not a camera: the structural test runs on a copy, outside the lock.
-        float v[fv::kViewRows][4];
-        if (byteOffset != 0 || bytes < fv::kViewEndBytes || !safeCopy(v, data + fv::kViewFirstRow * 16, sizeof(v))) return;
+        if (byteOffset != 0) return;
         fv::Camera c;
-        if (!fv::readCameraView(v, 1.0f, c, g_expectFy)) {
-            g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
+        if (!readSceneCamera(data, bytes, 0.0f, c)) return;
     }
     EnterCriticalSection(&g_probeLock);
     if (info.kind == Kind::Scene && byteOffset == 0) noteSceneRows(res, data, bytes);

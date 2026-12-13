@@ -446,6 +446,34 @@ void fovTests() {
     check(std::fabs(c.sampleFy / fv::fyFromFovDeg(67.0) - 1.0f) > 0.05f, "a 90 degree view is told apart from a 67 degree cockpit");
 }
 
+void clipRowsTests() {
+    // Build 337337: the clip matrix at rows 269..272, the eye at 274. A cockpit camera turned 40 degrees about y, 67 degree vertical
+    // FOV, 3440x1440, rebuilt as the game lays it out and read back: orientation and projection both come out of the rows.
+    fv::Camera want{};
+    float q[4];
+    axisAngle(0, 1, 0, 40.0f, q);
+    const float ex[3] = {1, 0, 0}, ey[3] = {0, 1, 0}, ez[3] = {0, 0, 1};
+    fv::turn(q, ex, want.right);
+    fv::turn(q, ey, want.up);
+    fv::turn(q, ez, want.forward);
+    want.fy = fv::fyFromFovDeg(67.0);
+    want.fx = want.fy / (3440.0f / 1440.0f);
+    want.eye[0] = 100.0f; want.eye[1] = -20.0f; want.eye[2] = 5000.0f;
+    float rows[6][4];
+    fv::rowsFromCamera(want, rows);
+    rows[3][2] = 0.025f;                                   // the near term of a reversed-depth projection
+    fv::Camera got;
+    check(fv::readCamera(rows, got), "the 337337 clip rows read as a camera");
+    check(fv::angleDeg(got.forward, want.forward) < 0.1 && fv::angleDeg(got.up, want.up) < 0.1, "their orientation is the camera's");
+    check(closeTo(got.fy, want.fy, 1e-4f) && closeTo(got.aspect(), 3440.0f / 1440.0f, 1e-3f), "their projection is the game's FOV and the window's shape");
+    // A square 90 degree reflection view from the same eye has the wrong shape for the window.
+    fv::Camera face = want;
+    face.fx = face.fy = 1.0f;
+    fv::rowsFromCamera(face, rows);
+    rows[3][2] = 0.025f;
+    check(fv::readCamera(rows, got) && std::fabs(got.aspect() / (3440.0f / 1440.0f) - 1.0f) > 0.03f, "a square reflection view is told apart by its shape");
+}
+
 void mixedRotationTests() {
     // ED-UP 0.24.3 RC1 (log 2026-12-12): the DLL fed the centre fit the pool's quaternion on frames where a pool group was picked and
     // the camera's otherwise, and the picked group was another object (17-19 m away, the camera 39 deg off its place). This replays
@@ -596,6 +624,7 @@ int main() {
     faOffTests();
     mixedRotationTests();
     fovTests();
+    clipRowsTests();
     followTests();
     cameraPickTests();
     std::printf("fv_core_test: %d checks, %d failed\n", g_checks, g_failed);

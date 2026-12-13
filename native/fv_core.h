@@ -88,6 +88,13 @@ constexpr unsigned kViewFirstRow = 270;
 constexpr unsigned kViewRows = 14;
 constexpr unsigned kViewEndBytes = (kViewFirstRow + kViewRows) * 16;
 
+// Build 337337 removed one row from the scene buffer below the camera block (ED-UP docs/build-337337.md): the clip matrix's columns
+// are rows 269..272 and the eye row 274, so readCamera() reads rows 269..274. Rows 276..278, read by readCameraView as the camera's
+// axes, held one direction to 0.01 degree for a whole flight while the ship turned 50 degrees every 2 s (trace 2026-12-12): not the
+// cockpit camera. The clip columns carry the true orientation and the true projection (fx, fy) every frame.
+constexpr unsigned kClipFirstRow = 269;
+constexpr unsigned kClipEndBytes = (kClipFirstRow + 6) * 16;
+
 // The game's vertical field of view (degrees, Elite's Settings.xml <FOV>) as the projection's vertical scale, 1 / tan(fov / 2).
 inline float fyFromFovDeg(double fovDeg) {
     if (!(fovDeg > 10.0 && fovDeg < 170.0)) return 0.0f;
