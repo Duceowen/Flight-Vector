@@ -396,8 +396,8 @@ struct ShipTrack {
 fv::NearRecord g_near[512];
 fv::Velocity g_velocity;
 fv::DirectionFilter g_dirFilter;     // a short low-pass on the velocity's direction (the eye's noise, not the ship's)
-float g_lastGoodVel[3] = {0, 0, 0};   // the last velocity worth showing, to coast through a window reset
-double g_lastGoodVelAt = 0;
+fv::VelocityHold g_velHold;          // repeats the last believable velocity through one bad frame, not through a real stop
+uint64_t g_collapseFrames = 0;       // frames whose step-median said "stopped" while the position fit said the ship was moving
 float g_prevEyePos[3] = {0, 0, 0};    // the sample before, for the raw step speed in the trace
 double g_prevEyeAt = 0;
 bool g_havePrevEye = false;
@@ -436,10 +436,10 @@ bool traceOk(double now) {
 float g_mainNear = 0;
 double g_mainNearAt = 0, g_lastPubAt = 0;
 float g_lastPubEye[3] = {0, 0, 0};
-float g_lockForward[3] = {0, 0, 1};
-float g_lockUp[3] = {0, 1, 0};
-double g_lockAt = 0;
+fv::EyeTrack g_eyeTrack;
+fv::OrientLock g_orientLock;
 uint64_t g_otherNear = 0, g_sameFrame = 0;
+uint64_t g_keepalives = 0;
 
 // The shared frame (Local\ED_InertialVector_SHM, 4 KB, the EDMC plugin's telemetry.py reads it).
 HANDLE g_mapping = nullptr;
@@ -459,6 +459,10 @@ void openShared() {
             existed ? "it existed already: if ED-UP's own exporter still publishes, turn its diag.inertial_vector_telemetry off" : "created");
 }
 
+fv::Frame g_lastFrame{};
+bool g_haveFrame = false;
+double g_lastKeepAt = 0;
+
 void publish(const fv::Frame& f) {
     if (!g_view) return;
     const uint32_t next = g_stable + 2u;
@@ -469,7 +473,23 @@ void publish(const fv::Frame& f) {
     std::memcpy(d + offsetof(fv::Frame, frame), src + offsetof(fv::Frame, frame), sizeof(fv::Frame) - offsetof(fv::Frame, frame));
     InterlockedExchange(reinterpret_cast<volatile LONG*>(&g_view->sequence), static_cast<LONG>(next));
     g_stable = next;
+    g_lastFrame = f;
+    g_haveFrame = true;
     ++g_published;
+}
+
+// The plugin hides when nothing new arrives for 0.5 s. A rejected camera used to publish nothing for that long (flight
+// 2026-12-13: no-frame gaps of 40 ticks, and some of about a second). Repeat the last frame often enough to stay inside
+// that window, and stop after 2 s so a real loss of the camera still hides the indicator.
+void noteRejected(double now) {
+    if (!g_haveFrame || g_lastPubAt <= 0 || now - g_lastPubAt < 0.25 || now - g_lastPubAt > 2.0) return;
+    if (g_lastKeepAt > 0 && now - g_lastKeepAt < 0.15) return;
+    fv::Frame f = g_lastFrame;
+    f.frame = ++g_frameNo;
+    f.timestampUs = GetTickCount64() * 1000ull;
+    publish(f);
+    g_lastKeepAt = now;
+    ++g_keepalives;
 }
 
 double g_lastReport = 0;
@@ -505,6 +525,18 @@ void report(double now) {
             static_cast<unsigned long long>(g_dupes), g_wantAspect, g_speed.speed(), g_speed.seconds, static_cast<unsigned long long>(g_speed.steps),
             static_cast<unsigned long long>(g_speed.jumps), g_haveCam ? g_cam.eye[0] : 0.f, g_haveCam ? g_cam.eye[1] : 0.f,
             g_haveCam ? g_cam.eye[2] : 0.f, static_cast<unsigned long long>(g_faults));
+    logLine("5s: velocity step-median read as stopped while the ship was moving: %llu frames (published from the position fit, so the "
+            "indicator stayed up); held the last good velocity through a glitch: %llu frames",
+            static_cast<unsigned long long>(g_collapseFrames), static_cast<unsigned long long>(g_velHold.held));
+    logLine("5s: camera reacquire: eye-switches=%llu orient-switches=%llu keepalive-frames=%llu (a keepalive repeats the last frame so a "
+            "short gap does not look like a dead feed)",
+            static_cast<unsigned long long>(g_eyeTrack.switches), static_cast<unsigned long long>(g_orientLock.switches),
+            static_cast<unsigned long long>(g_keepalives));
+    g_collapseFrames = 0;
+    g_velHold.held = 0;
+    g_eyeTrack.switches = 0;
+    g_orientLock.switches = 0;
+    g_keepalives = 0;
     for (auto& kv : g_stats) {
         BufferStats& b = kv.second;
         const uint64_t mapsTotal = b.maps[0] + b.maps[1] + b.maps[2] + b.maps[3] + b.maps[4] + b.maps[5];
@@ -665,14 +697,14 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         cand->buffer = buffer;
     } else {
         cand->moved *= std::exp(-(now - cand->at) / 2.0);
-        cand->moved += fv::distance(c.eye, cand->eye);
+        cand->moved += fv::cameraMotionAdd(fv::distance(c.eye, cand->eye));
     }
     std::memcpy(cand->eye, c.eye, sizeof(cand->eye));
     cand->at = now;
     CamCandidate* best = nullptr;
     for (CamCandidate& k : g_camCands)
         if (k.buffer && now - k.at < 1.0 && (!best || k.moved > best->moved)) best = &k;
-    if (best != cand) { ++g_otherNear; return; }
+    if (best != cand) { ++g_otherNear; noteRejected(now); return; }
     // Two draws of one present frame can arrive a few ms apart with different rows (the trace of 2026-12-11 had pairs 3 ms
     // apart whose markers differed by half the screen while the ship's quaternion was identical). A real frame is at least
     // 8 ms at 120 fps, so anything closer is the same frame: keep the first, whatever its eye.
@@ -681,27 +713,17 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     if (sameEye && now - g_lastPubAt < 0.02) { ++g_sameFrame; return; }
     // One view only: the buffer is reused for several cameras (the ship's, a panel's, shadow and reflection passes), so a sample that
     // jumps far from the last accepted eye is another view and would reset the velocity window every frame (flown 2026-12-10: 2696
-    // jumps in 5 s). The ship's camera moves continuously, so it is the one that is kept.
-    if (g_lastPubAt > 0 && now - g_lastPubAt < 1.0) {
-        // Above any ship's speed (1500 m/s), so a real frame always passes however fast the sample rate; a view change never does.
-        const float limit = 2.0f > 1500.0f * static_cast<float>(now - g_lastPubAt) ? 2.0f : 1500.0f * static_cast<float>(now - g_lastPubAt);
-        if (fv::distance(c.eye, g_lastPubEye) > limit) {
-            ++g_otherNear;
-            return;
-        }
-        // A sticky orientation lock: the same eye can belong to several views (the world camera, the cockpit pass, the HUD and hologram
-        // cameras), and following whichever came last made the indicator jump between them (flown 2026-12-10). The lock keeps one view
-        // (within a few degrees, more as time passes so a fast roll is not refused) and only lets go after 0.7 s without it.
-        const double since = now - g_lockAt;
-        const double turnLimit = 5.0 + 400.0 * since;
-        if (g_lockAt > 0 && since < 0.7 &&
-            (fv::angleDeg(c.forward, g_lockForward) > turnLimit || fv::angleDeg(c.up, g_lockUp) > turnLimit)) {
-            ++g_otherNear;
-            return;
-        }
-        std::memcpy(g_lockForward, c.forward, sizeof(c.forward));
-        std::memcpy(g_lockUp, c.up, sizeof(c.up));
-        g_lockAt = now;
+    // jumps in 5 s). The ship's camera moves continuously. A run of samples that agree with each other, though not with the eye we
+    // had latched, is taken after a few frames (fv::EyeTrack) instead of publishing nothing for a second.
+    bool reanchor = false;
+    {
+        const fv::EyeTrack::Result eye = g_eyeTrack.propose(c.eye, now);
+        if (eye == fv::EyeTrack::Reject) { ++g_otherNear; noteRejected(now); return; }
+        reanchor = eye == fv::EyeTrack::Reanchor;
+        if (reanchor) g_orientLock.take(c.forward, c.up, now);
+        else if (!g_orientLock.accept(c.forward, c.up, now)) { ++g_otherNear; noteRejected(now); return; }
+    }
+    if (!reanchor && g_lastPubAt > 0 && now - g_lastPubAt < 1.0) {
         // Of the views that share an orientation, keep the one that actually travels: the ship's camera moves with the ship, while the
         // HUD and hologram cameras barely move. Flown 2026-12-10: with a near-static view the published speed was 0 at 210 m/s.
         struct EyeView { float p[3]; double moved; double at; };
@@ -718,9 +740,11 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         for (const EyeView& k : views) if (k.at > 0 && now - k.at < 2.0 && k.moved > bestMoved) bestMoved = k.moved;
         if (hit && bestMoved > 2.0 && hit->moved < bestMoved) {
             ++g_otherNear;
+            noteRejected(now);
             return;
         }
     }
+    g_eyeTrack.commit();
     float rows[6][4];
     fv::rowsFromCamera(c, rows);
     if (std::memcmp(rows, g_lastRows, sizeof(rows)) == 0) { ++g_dupes; return; }
@@ -736,6 +760,11 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     for (int i = 0; i < 3; ++i) g_prevEyePos[i] = c.eye[i];
     g_prevEyeAt = now;
     g_havePrevEye = true;
+    if (reanchor) {
+        // The jump itself is not a velocity. The next samples rebuild it; the hold repeats the last good one meanwhile.
+        g_velocity.reset();
+        g_dirFilter.reset();
+    }
     // The camera's frame interval (for telling this frame's pool write from the frame before's).
     if (g_prevCamAt > 0) {
         const double dtc = now - g_prevCamAt;
@@ -752,8 +781,8 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         g_ship.count = 0;
         g_offset.reset();
         g_center.reset();
-        // Keep the last good velocity and its timestamp: a brief camera stall while flying fast (log 2026-12-12: five
-        // one-second gaps in a row) is not a stop, and clearing the coast here made the plugin hide the arrow at speed.
+        // Keep the held velocity: a brief camera stall while flying fast (log 2026-12-12: five one-second gaps in a row)
+        // is not a stop, and clearing it here made the plugin hide the arrow at speed. The window itself is stale and goes.
         g_velocity.reset();
         g_dirFilter.reset();
         g_havePrevEye = false;
@@ -879,35 +908,24 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     g_velocity.add(track, now);
     if (g_cfg.publish) {
         openShared();
-        // Speed over the half second (single frames' steps swing), direction over the last 0.12 s: a half-second direction lags a
-        // turn by a quarter second, which drew the arrow drifting while turning (flown 2026-12-05).
-        float v[3], vs[3];
-        bool haveVel = g_velocity.get(v);
-        if (haveVel && g_velocity.slope(vs, 0.15)) {
-            const float sl = std::sqrt(fv::dot3(v, v)), ss = std::sqrt(fv::dot3(vs, vs));
-            if (ss > 1e-3f) for (int i = 0; i < 3; ++i) v[i] = vs[i] / ss * sl;
+        // Speed from the position fit, direction from its last 0.15 s (fv::readVelocity). The old combination took the
+        // median of the per-frame steps as the speed: while boosting or braking, most of those steps are near-zero repeats
+        // of a jittering eye, the median collapses to 0, and the plugin's deadzone hides the indicator until the speed settles.
+        float v[3], med[3];
+        bool haveVel = fv::readVelocity(g_velocity, v);
+        if (haveVel && g_velocity.get(med)) {
+            const float published = std::sqrt(fv::dot3(v, v)), median = std::sqrt(fv::dot3(med, med));
+            if (median < 15.0f && published > 40.0f) ++g_collapseFrames;
         }
         float vd[3];
         if (haveVel && g_dirFilter.update(v, now, vd)) {
             const float sl = std::sqrt(fv::dot3(v, v));
             for (int i = 0; i < 3; ++i) v[i] = vd[i] * sl;
         }
-        // A reset (a re-anchor, a view pair too far apart) empties the window for a few frames, and the plugin read the
-        // missing velocity as "not moving" and dropped the arrow and markers. Coast on the last good velocity for 0.1 s;
-        // A window reset after a boost (a step over kMaxStepSpeed) publishes speed 0, which the plugin's deadzone hides as a
-        // lost ship (log 2026-12-12: 300+ below-deadzone frames in 5 s while the game was in flight). The last good velocity is
-        // still what the ship was doing a moment ago; coast on it until real samples return. A genuine full stop is caught by
-        // the plugin's own deadzone, which is what the user configures.
-        const float speedNow = std::sqrt(fv::dot3(v, v));
-        const double coastFor = 2.0;
-        if ((!haveVel || speedNow < 5.0f) && g_lastGoodVelAt > 0 && now - g_lastGoodVelAt < coastFor &&
-            std::sqrt(fv::dot3(g_lastGoodVel, g_lastGoodVel)) > 30.0f) {
-            for (int i = 0; i < 3; ++i) v[i] = g_lastGoodVel[i];
-            haveVel = true;
-        } else if (haveVel) {
-            for (int i = 0; i < 3; ++i) g_lastGoodVel[i] = v[i];
-            g_lastGoodVelAt = now;
-        }
+        // A reset empties the window for a few frames, and a single nonsense sample used to publish speed 0, which the
+        // plugin's deadzone hides as a lost ship. Repeat the last believable velocity through that. A real stop is a slope
+        // that falls frame by frame, and that is published, so the deadzone still hides the indicator once the ship is slow.
+        haveVel = g_velHold.apply(v, haveVel, now, v);
         if (!haveVel) v[0] = v[1] = v[2] = 0.0f;   // the trace must not print an uninitialized velocity
         float r6[6][4];
         std::memcpy(r6, rows, sizeof(r6));

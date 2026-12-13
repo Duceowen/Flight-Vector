@@ -153,7 +153,7 @@ def _poll() -> None:
                     pass
         else:
             with _lock:
-                if now - _latest["at"] > 1.0:
+                if now - _latest["at"] > 1.5:
                     _latest["frame"] = None
         _stop.wait(1.0 / 90.0)
 
@@ -162,7 +162,10 @@ def _current_frame():
     with _lock:
         frame = _latest["frame"]
         at = _latest["at"]
-    if frame is None or time.monotonic() - at > 0.5:
+    # 1.25 s, not 0.5. A rejected camera used to publish nothing for about half a second (and sometimes a full second);
+    # the overlay counted that as no-frame and hid. The DLL now repeats the last frame, and this grace covers one gap
+    # the repeat does not.
+    if frame is None or time.monotonic() - at > 1.25:
         return None
     return frame
 

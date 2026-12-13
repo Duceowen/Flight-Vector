@@ -50,6 +50,19 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(frame.prograde_u, 0.25)
         self.assertEqual(frame.age_seconds, 0.0)
 
+    def test_default_grace_covers_the_short_publish_gaps(self):
+        # The flight of 2026-12-13 hid the indicator on gaps of about 0.5 s, and some of about 1 s. The default
+        # grace has to outlast those; a feed that is actually gone still goes stale.
+        reader = TelemetryReader()
+        self.addCleanup(reader.close)
+        reader._map = io.BytesIO(packet())
+        self.assertIsNotNone(reader.read())
+        self.now.return_value = 11.0
+        self.assertIsNotNone(reader.read())
+        self.now.return_value = 11.3
+        self.assertIsNone(reader.read())
+        self.assertIn("stale telemetry", reader.last_error)
+
     def test_repeated_reads_do_not_refresh_stale_frame(self):
         self.reader.read()
         for elapsed in (0.1, 0.3, 0.5):
