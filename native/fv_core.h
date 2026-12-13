@@ -459,7 +459,7 @@ struct VelocityHold {
     bool have = false;
     uint64_t held = 0;
     // `v` and `out` may be the same array (the publisher passes one buffer).
-    bool apply(const float v[3], bool haveV, double now, float out[3]) {
+    bool apply(const float v[3], bool haveV, double now, float out[3], float eyeSpeed = -1.0f) {
         if (!haveV || !finite3(v)) {
             if (have && now > lastAt && now - lastAt < kGap) {
                 ++held;
@@ -475,9 +475,14 @@ struct VelocityHold {
         const double dt = have ? now - lastAt : 0.0;
         // Cap the interval so a long hitch cannot make any drop look gradual. 2000 m/s^2 over 50 ms is 100 m/s.
         const float allowed = (dt > 0.0 && dt < 2.0) ? kMaxDecel * static_cast<float>(dt < 0.05 ? dt : 0.05) : 1.0e9f;
-        if (have && prev > 30.0f && sp + 8.0f < prev - allowed) {
+        // The eye still covering ground means this "stop" is the fit, not the ship (flight 2026-12-13: below-deadzone
+        // for a few tenths of a second, and once for about 1.4 s, while the eye was still moving and the last
+        // published speed was hundreds of m/s). Believe it only once the eye has slowed too. eyeSpeed < 0: unknown.
+        const bool eyeMoving = eyeSpeed >= 40.0f;
+        const bool collapsed = have && prev > 30.0f && sp < 15.0f && eyeMoving;
+        if (collapsed || (have && prev > 30.0f && sp + 8.0f < prev - allowed)) {
             if (rejectSince < 0.0) rejectSince = now;
-            if (now - rejectSince < kGiveUp) {
+            if (eyeMoving || now - rejectSince < kGiveUp) {
                 ++held;
                 for (int i = 0; i < 3; ++i) out[i] = last[i];
                 return true;
@@ -512,8 +517,11 @@ struct EyeTrack {
     float last[3] = {0, 0, 0};
     double lastAt = 0;
     float runEye[3] = {0, 0, 0};
+    float runOrigin[3] = {0, 0, 0};
     double runAt = 0;
+    double runOriginAt = 0;
     int run = 0;
+    float trackSpeed = 0;          // m/s of the camera we trust, from its last accepted step
     float pendingEye[3] = {0, 0, 0};
     double pendingNow = 0;
     Result pending = Reject;
@@ -531,17 +539,30 @@ struct EyeTrack {
         // that threw the speed fit off). Past that, a run of samples that agree with each other is taken instead.
         const double elapsed = now - lastAt;
         const float limit = std::max(2.0f, kMaxSpeed * static_cast<float>(elapsed < 0.02 ? elapsed : 0.02));
-        if (distance(eye, last) <= limit) { run = 0; pending = Accept; return Accept; }
+        if (distance(eye, last) <= limit) {
+            trackSpeed = elapsed > 1e-4 ? static_cast<float>(distance(eye, last) / elapsed) : 0.0f;
+            run = 0;
+            pending = Accept;
+            return Accept;
+        }
         const double runDt = now - runAt;
         if (run > 0 && runDt > 0.0 && runDt < 0.1 &&
             distance(eye, runEye) <= std::max(2.0f, kMaxSpeed * static_cast<float>(runDt < 0.02 ? runDt : 0.02))) {
             for (int i = 0; i < 3; ++i) runEye[i] = eye[i];
             runAt = now;
-            if (++run >= kSwitchAfter) { pending = Reanchor; return Reanchor; }
+            if (++run >= kSwitchAfter) {
+                // A view that sits still is not the ship we were just flying (flight 2026-12-13: switching onto one
+                // published speed 0 and the plugin's deadzone hid the indicator for a fraction of a second).
+                const double span = now - runOriginAt;
+                const float runSpeed = span > 1e-3 ? distance(eye, runOrigin) / static_cast<float>(span) : 0.0f;
+                if (trackSpeed > 40.0f && runSpeed < 15.0f) return Reject;
+                pending = Reanchor;
+                return Reanchor;
+            }
             return Reject;
         }
-        for (int i = 0; i < 3; ++i) runEye[i] = eye[i];
-        runAt = now;
+        for (int i = 0; i < 3; ++i) { runEye[i] = eye[i]; runOrigin[i] = eye[i]; }
+        runAt = runOriginAt = now;
         run = 1;
         return Reject;
     }
@@ -564,6 +585,7 @@ struct OrientLock {
     float fwd[3] = {0, 0, 1};
     float up[3] = {0, 1, 0};
     double at = 0;
+    double switchedAt = -1.0;          // last time a different view replaced the lock; further switches wait
     float pendF[3] = {0, 0, 1};
     float pendU[3] = {0, 1, 0};
     int pend = 0;
@@ -584,7 +606,15 @@ struct OrientLock {
             for (int i = 0; i < 3; ++i) { pendF[i] = f[i]; pendU[i] = u[i]; }
             pend = 1;
         }
-        if (pend >= 3) { take(f, u, now); ++switches; return true; }
+        if (pend >= 3) {
+            // Two orientations trading every few frames (102 switches in one 5 s window, 2026-12-13) jerked the arrow.
+            // A continuous turn still updates above; only this jump to a different view waits.
+            if (switchedAt >= 0.0 && now - switchedAt < 0.3) return false;
+            take(f, u, now);
+            switchedAt = now;
+            ++switches;
+            return true;
+        }
         return false;
     }
 };

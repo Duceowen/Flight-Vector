@@ -701,6 +701,26 @@ void dropoutTests() {
         hold.apply(v, true, t, out);
     }
     check(speedOf(out) < 5.0f, "a real stop, slowing every frame, is published and the deadzone can hide it");
+    // The fit says stopped but the eye is still doing 400 m/s: keep the last velocity the whole time.
+    fv::VelocityHold movingEye;
+    t = 0.0;
+    for (int i = 0; i < 10; ++i) {
+        const float v[3] = {400.0f, 0.0f, 0.0f};
+        t += 0.016;
+        movingEye.apply(v, true, t, out, 400.0f);
+    }
+    for (int i = 0; i < 40; ++i) {                 // 0.64 s of a false zero, longer than the old give-up
+        t += 0.016;
+        const float stopped[3] = {0.0f, 0.0f, 0.0f};
+        check(movingEye.apply(stopped, true, t, out, 400.0f) && speedOf(out) > 300.0f,
+              "a zero fit while the eye is still moving does not blank the indicator");
+    }
+    for (int i = 0; i < 10; ++i) {                 // the eye really has stopped
+        t += 0.016;
+        const float stopped[3] = {0.0f, 0.0f, 0.0f};
+        movingEye.apply(stopped, true, t, out, 0.0f);
+    }
+    check(speedOf(out) < 5.0f, "once the eye stops too, the stop is published");
 
     // Direction still follows a turn: the long window is mostly the old way, the published vector is the new way.
     fv::Velocity turn;
@@ -759,6 +779,23 @@ void gateTests() {
     }
     check(switches == 1 && std::fabs(latched.last[0] - 80.0f) < 0.1f, "after the switch we follow the new camera");
 
+    // The camera we trust is doing 400 m/s. A stationary eye 80 m away must not be taken: that published speed 0
+    // and the deadzone hid the indicator (flight 2026-12-13).
+    fv::EyeTrack moving;
+    for (int i = 0; i < 8; ++i) {
+        const float eye[3] = {0.0f, 0.0f, 6.4f * static_cast<float>(i)};   // 400 m/s at 16 ms
+        check(moving.propose(eye, i * 0.016) == fv::EyeTrack::Accept, "cruise is the camera we trust");
+        moving.commit();
+    }
+    int stolen = 0;
+    for (int i = 0; i < 6; ++i) {
+        const float parked[3] = {80.0f, 0.0f, 6.4f * 7.0f};
+        const fv::EyeTrack::Result r = moving.propose(parked, (8 + i) * 0.016);
+        if (r == fv::EyeTrack::Reanchor) ++stolen;
+        check(r == fv::EyeTrack::Reject, "a stationary view is not a new camera while the ship is moving");
+    }
+    check(stolen == 0 && std::fabs(moving.last[2] - 6.4f * 7.0f) < 0.1f, "the moving eye is still the one we follow");
+
     fv::OrientLock turning;
     const float ahead[3] = {0, 0, 1}, up[3] = {0, 1, 0};
     check(turning.accept(ahead, up, 0.0), "the first orientation is the lock");
@@ -772,6 +809,9 @@ void gateTests() {
     const float flipped[3] = {0, 0, -1};   // 180 degrees off, and it stays: the old lock took ~0.5 s to allow that
     check(!orient.accept(flipped, up, 0.016) && !orient.accept(flipped, up, 0.032), "one or two frames of a reversed view are refused");
     check(orient.accept(flipped, up, 0.048), "a view that stays is taken on its third frame, not half a second later");
+    const float backAhead[3] = {0, 0, 1};
+    check(!orient.accept(backAhead, up, 0.064) && !orient.accept(backAhead, up, 0.080) && !orient.accept(backAhead, up, 0.096),
+          "flipping straight back is refused until the view has actually settled");
 }
 }  // namespace
 

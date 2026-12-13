@@ -925,7 +925,8 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         // A reset empties the window for a few frames, and a single nonsense sample used to publish speed 0, which the
         // plugin's deadzone hides as a lost ship. Repeat the last believable velocity through that. A real stop is a slope
         // that falls frame by frame, and that is published, so the deadzone still hides the indicator once the ship is slow.
-        haveVel = g_velHold.apply(v, haveVel, now, v);
+        // stepSpeed is this sample's eye step. A fit that says "stopped" while the eye is still moving is not a stop.
+        haveVel = g_velHold.apply(v, haveVel, now, v, stepSpeed);
         if (!haveVel) v[0] = v[1] = v[2] = 0.0f;   // the trace must not print an uninitialized velocity
         float r6[6][4];
         std::memcpy(r6, rows, sizeof(r6));

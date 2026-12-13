@@ -33,6 +33,14 @@ class FlightStateTests(unittest.TestCase):
         for gui in (0, 1, 2, 3, 4):
             self.assertTrue(state(fs.IN_MAIN_SHIP, gui=gui).visible, gui)
 
+    def test_a_brief_dip_under_the_threshold_does_not_hide(self):
+        # Flight 2026-12-13: 1 tick, and 27 ticks (~0.3 s), of below-deadzone while the last speed was still ~300 m/s.
+        self.assertFalse(fs.dip_hides(0.0, True))
+        self.assertFalse(fs.dip_hides(0.3, True))
+        self.assertTrue(fs.dip_hides(0.4, True))
+        self.assertTrue(fs.dip_hides(1.4, True))          # a real second under the threshold still hides
+        self.assertTrue(fs.dip_hides(0.0, False))         # spooling up from a stop hides at once
+
     def test_unknown_until_first_status(self):
         s = fs.FlightState()
         self.assertEqual(s.hidden_reason(), "no-status-yet")
