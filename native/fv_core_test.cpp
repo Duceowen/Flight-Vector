@@ -712,6 +712,67 @@ void dropoutTests() {
     check(fv::readVelocity(turn, turned) && turned[2] > 100.0f && std::fabs(turned[0]) < 40.0f,
           "after a turn the published direction is the new one and the speed is still a flight speed");
 }
+
+void gateTests() {
+    check(fv::cameraMotionAdd(5.0f) == 5.0f, "a real step counts toward which camera is the ship's");
+    check(fv::cameraMotionAdd(5000.0f) == 0.0f && fv::cameraMotionAdd(0.001f) == 0.0f,
+          "a teleport and sub-centimetre noise do not, so a jumping view cannot outscore the ship");
+
+    // 1700 m/s, the eye speed in the bad windows of the 2026-12-13 flight. The old 1500 m/s gate rejected every sample and
+    // then stayed silent for a second. Every sample here is the same camera and must be kept.
+    fv::EyeTrack fast;
+    int rejected = 0, accepted = 0;
+    for (int i = 0; i < 200; ++i) {
+        const float eye[3] = {0.0f, 0.0f, 1700.0f * static_cast<float>(i) / 120.0f};
+        const fv::EyeTrack::Result r = fast.propose(eye, i / 120.0);
+        if (r == fv::EyeTrack::Reject) ++rejected;
+        else { fast.commit(); ++accepted; }
+    }
+    check(rejected == 0 && accepted == 200, "a boost faster than 1500 m/s is still the ship's camera on every frame");
+
+    // One outlier, then the ship again: the outlier is ignored and does not move the eye we trust.
+    fv::EyeTrack ship;
+    for (int i = 0; i < 10; ++i) {
+        const float eye[3] = {0.0f, 0.0f, 8.0f * static_cast<float>(i)};
+        check(ship.propose(eye, i * 0.016) == fv::EyeTrack::Accept, "steady flight is accepted");
+        ship.commit();
+    }
+    const float outlier[3] = {0.0f, 0.0f, 200.0f};
+    check(ship.propose(outlier, 10 * 0.016) == fv::EyeTrack::Reject, "one far sample is not a new camera");
+    const float back[3] = {0.0f, 0.0f, 8.0f * 11};
+    check(ship.propose(back, 11 * 0.016) == fv::EyeTrack::Accept, "the ship, still on its line, is accepted again");
+    ship.commit();
+    check(std::fabs(ship.last[2] - 88.0f) < 0.1f, "the outlier never became the eye we follow");
+
+    // Latched onto a bad eye: the real camera is 80 m away and moves smoothly. Take it on the third sample, not after a second.
+    fv::EyeTrack latched;
+    const float bad[3] = {0.0f, 0.0f, 0.0f};
+    check(latched.propose(bad, 0.0) == fv::EyeTrack::Accept, "the first eye is accepted");
+    latched.commit();
+    int switches = 0;
+    for (int i = 1; i <= 5; ++i) {
+        const float eye[3] = {80.0f, 0.0f, 6.0f * static_cast<float>(i)};
+        const fv::EyeTrack::Result r = latched.propose(eye, i * 0.016);
+        if (r == fv::EyeTrack::Reanchor) { latched.commit(); ++switches; check(i == 3, "the real camera is taken on its third sample"); }
+        else if (i < 3) check(r == fv::EyeTrack::Reject, "the first two samples of a new camera are not taken yet");
+        else { check(r == fv::EyeTrack::Accept, "once switched, the new camera is followed"); latched.commit(); }
+    }
+    check(switches == 1 && std::fabs(latched.last[0] - 80.0f) < 0.1f, "after the switch we follow the new camera");
+
+    fv::OrientLock turning;
+    const float ahead[3] = {0, 0, 1}, up[3] = {0, 1, 0};
+    check(turning.accept(ahead, up, 0.0), "the first orientation is the lock");
+    for (int i = 1; i <= 30; ++i) {
+        const float a = 3.0f * static_cast<float>(i) * 0.0174533f;   // 3 degrees a frame, ~190 deg/s
+        const float f[3] = {std::sin(a), 0.0f, std::cos(a)};
+        check(turning.accept(f, up, i * 0.016), "a fast but continuous turn is not refused");
+    }
+    fv::OrientLock orient;
+    check(orient.accept(ahead, up, 0.0), "a second lock starts ahead");
+    const float flipped[3] = {0, 0, -1};   // 180 degrees off, and it stays: the old lock took ~0.5 s to allow that
+    check(!orient.accept(flipped, up, 0.016) && !orient.accept(flipped, up, 0.032), "one or two frames of a reversed view are refused");
+    check(orient.accept(flipped, up, 0.048), "a view that stays is taken on its third frame, not half a second later");
+}
 }  // namespace
 
 
@@ -724,6 +785,7 @@ int main() {
     speedTests();
     velocityTests();
     dropoutTests();
+    gateTests();
     shipPickTests();
     frameTests();
     directionFilterTests();

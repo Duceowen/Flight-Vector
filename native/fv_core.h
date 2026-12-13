@@ -311,10 +311,10 @@ struct EyeSpeed {
 struct Velocity {
     static constexpr int kCap = 192;
     static constexpr double kJumpSpeed = 5000.0;
-    // No ship in normal space reaches this (the game's fastest is a fraction of it): a step faster is two different views
-    // paired, or a bad sample. Such a step is dropped, not added: one bad sample must not cancel the median to zero and
-    // read as "not moving" (trace 2026-12-11), and it must not empty the window either.
-    static constexpr float kMaxStepSpeed = 1200.0f;
+    // Above any boost (the 2026-12-13 flight's eye path reached ~1700 m/s while the ship was near 570). A faster step is
+    // two views paired. It is dropped, and it must not become the next step's origin: measuring from the outlier made the
+    // following sample a spike the other way and the fit read as "stopped".
+    static constexpr float kMaxStepSpeed = 2500.0f;
     uint64_t rejected = 0;
     double window = 0.5;
     // Per-sample velocity steps, not positions: the median of them is robust to the alternating samples of two nearby camera views,
@@ -334,17 +334,19 @@ struct Velocity {
             for (int i = 0; i < 3; ++i) st[i] = static_cast<float>((eye[i] - prevP[i]) / dt);
             const float speed = std::sqrt(dot3(st, st));
             if (speed > kJumpSpeed) reset();                   // a coordinate re-anchor: start the window again
-            else if (speed > kMaxStepSpeed) ++rejected;        // not this ship: keep the window
-            else {
+            else if (speed > kMaxStepSpeed) {
+                ++rejected;                                    // not this ship: keep the window and the previous eye
+                return;
+            } else {
                 t[head] = now;
                 for (int i = 0; i < 3; ++i) { s[head][i] = st[i]; p_[head][i] = eye[i]; }
                 head = (head + 1) % kCap;
                 if (count < kCap) ++count;
-            }
-            while (count > 4) {                                // drop what has left the window, keeping a few samples
-                const int oldest = (head + kCap - count) % kCap;
-                if (now - t[oldest] <= window) break;
-                --count;
+                while (count > 4) {                            // drop what has left the window, keeping a few samples
+                    const int oldest = (head + kCap - count) % kCap;
+                    if (now - t[oldest] <= window) break;
+                    --count;
+                }
             }
         }
         for (int i = 0; i < 3; ++i) prevP[i] = eye[i];
@@ -414,8 +416,8 @@ struct Velocity {
     }
 };
 
-// The velocity to publish. Magnitude is the slope of position over the whole window; direction is the slope over the last
-// 0.15 s, so a turn is not lagged by a quarter second.
+// The velocity to publish. The last 0.15 s of the position slope, direction and magnitude both: a half-second magnitude
+// lags a turn and, when an older sample in that window is a bad eye, drags the speed down through the deadzone.
 //
 // It must not be the median of the per-frame steps. The camera buffer is read several times a frame. In steady flight those
 // repeats are the same eye and are dropped, but while boosting or braking the eye jitters by millimetres, so each repeat is a
@@ -427,27 +429,29 @@ inline bool readVelocity(const Velocity& vel, float out[3]) {
     float full[3], recent[3];
     const bool haveFull = vel.slope(full);
     const bool haveRecent = vel.slope(recent, 0.15);
-    if (!haveFull && !haveRecent) return vel.get(out);
-    const float* magSrc = haveFull ? full : recent;
-    const float sl = std::sqrt(dot3(magSrc, magSrc));
-    const float* dirSrc = haveRecent ? recent : full;
-    const float ss = std::sqrt(dot3(dirSrc, dirSrc));
-    if (ss > 1e-3f && sl > 1e-3f) {
-        for (int i = 0; i < 3; ++i) out[i] = dirSrc[i] / ss * sl;
-    } else if (haveFull) {
-        for (int i = 0; i < 3; ++i) out[i] = full[i];
-    } else {
-        for (int i = 0; i < 3; ++i) out[i] = recent[i];
-    }
+    const float recentSpeed = haveRecent ? std::sqrt(dot3(recent, recent)) : 0.0f;
+    const float fullSpeed = haveFull ? std::sqrt(dot3(full, full)) : 0.0f;
+    const float* src = nullptr;
+    // Under 30 m/s the short window still wobbles on a hover whose eyes alternate (about 12 m/s in the test of that
+    // case); the half-second fit is the one that sits near zero. Above 30 the short window is real motion, and it must
+    // win even when the longer fit has been dragged down by an older bad eye.
+    if (haveRecent && recentSpeed >= 30.0f && recentSpeed <= Velocity::kMaxStepSpeed) src = recent;
+    else if (haveFull && fullSpeed <= Velocity::kMaxStepSpeed) src = full;
+    else if (haveRecent) src = recent;
+    else if (!vel.get(out)) return false;
+    else return finite3(out);
+    if (!src) return false;
+    for (int i = 0; i < 3; ++i) out[i] = src[i];
     return finite3(out);
 }
 
 // Keeps the last velocity a ship could actually have reached, so one dropped or nonsense frame does not publish "stopped"
 // (the plugin then hides everything below its speed threshold). A real stop still gets through: slowing down frame by frame
-// is adopted, and a reading that stays impossibly low is believed after a third of a second.
+// is adopted, and a reading that stays impossibly low is believed after a couple of frames — holding it for a third of a
+// second (the 2026-12-13 flight did, up to 53 frames a window) froze the arrow and then dropped it when the hold gave up.
 struct VelocityHold {
     static constexpr float kMaxDecel = 2000.0f;   // m/s^2, above any ship in normal space
-    static constexpr double kGiveUp = 0.35;       // seconds an impossibly low reading must persist before it is believed
+    static constexpr double kGiveUp = 0.08;       // seconds an impossibly low reading must persist before it is believed
     static constexpr double kGap = 0.5;           // seconds to repeat the last velocity when the window is empty
     float last[3] = {0, 0, 0};
     double lastAt = 0;
@@ -485,6 +489,103 @@ struct VelocityHold {
         have = true;
         rejectSince = -1.0;
         return std::isfinite(sp);
+    }
+};
+
+// How much a camera buffer's "how far has this eye moved" score grows for one step. A teleport adds nothing, so a buffer
+// that jumps between views cannot outscore the ship's own camera (flight 2026-12-13: the ship camera was dropped for a
+// second or two at a time, and the plugin's 0.5 s stale limit hid the indicator). A real step, up to 40 m, counts in full.
+inline float cameraMotionAdd(float stepMetres) {
+    if (!(stepMetres >= 0.05f && stepMetres <= 40.0f)) return 0.0f;
+    return stepMetres;
+}
+
+// Which eye samples belong to the camera we are following. A step under kMaxSpeed is the same camera. A step faster is
+// somewhere else: one such sample is ignored, but a run of samples that are continuous with each other is the real camera
+// (we had latched a bad eye) and is taken after kSwitchAfter of them. The old gate instead stayed silent for a full second,
+// which is longer than the plugin waits before hiding.
+struct EyeTrack {
+    static constexpr float kMaxSpeed = 2500.0f;
+    static constexpr int kSwitchAfter = 3;
+    enum Result { Reject = 0, Accept = 1, Reanchor = 2 };
+    bool have = false;
+    float last[3] = {0, 0, 0};
+    double lastAt = 0;
+    float runEye[3] = {0, 0, 0};
+    double runAt = 0;
+    int run = 0;
+    float pendingEye[3] = {0, 0, 0};
+    double pendingNow = 0;
+    Result pending = Reject;
+    uint64_t switches = 0;
+
+    Result propose(const float eye[3], double now) {
+        pending = Reject;
+        if (!finite3(eye)) return Reject;
+        for (int i = 0; i < 3; ++i) pendingEye[i] = eye[i];
+        pendingNow = now;
+        if (!have) { pending = Accept; return Accept; }
+        if (!(now > lastAt)) return Reject;
+        // Only the last 20 ms of motion can be "the same camera" in one step. A longer gap makes the limit huge and a
+        // fixed view-to-view offset starts to look like flight (flight 2026-12-13: a second of silence, then one jump
+        // that threw the speed fit off). Past that, a run of samples that agree with each other is taken instead.
+        const double elapsed = now - lastAt;
+        const float limit = std::max(2.0f, kMaxSpeed * static_cast<float>(elapsed < 0.02 ? elapsed : 0.02));
+        if (distance(eye, last) <= limit) { run = 0; pending = Accept; return Accept; }
+        const double runDt = now - runAt;
+        if (run > 0 && runDt > 0.0 && runDt < 0.1 &&
+            distance(eye, runEye) <= std::max(2.0f, kMaxSpeed * static_cast<float>(runDt < 0.02 ? runDt : 0.02))) {
+            for (int i = 0; i < 3; ++i) runEye[i] = eye[i];
+            runAt = now;
+            if (++run >= kSwitchAfter) { pending = Reanchor; return Reanchor; }
+            return Reject;
+        }
+        for (int i = 0; i < 3; ++i) runEye[i] = eye[i];
+        runAt = now;
+        run = 1;
+        return Reject;
+    }
+    void commit() {
+        if (pending != Accept && pending != Reanchor) return;
+        for (int i = 0; i < 3; ++i) last[i] = pendingEye[i];
+        lastAt = pendingNow;
+        have = true;
+        run = 0;
+        if (pending == Reanchor) ++switches;
+        pending = Reject;
+    }
+};
+
+// The same idea for the camera's orientation. A fast turn is allowed (the limit opens at 400 deg/s). One frame of a different
+// view is refused, but a view that stays put is taken on its third frame rather than after the limit has opened, which for a
+// reversed camera was most of a second of silence (flight 2026-12-13: no-frame gaps of 40 ticks, about 0.5 s).
+struct OrientLock {
+    bool have = false;
+    float fwd[3] = {0, 0, 1};
+    float up[3] = {0, 1, 0};
+    double at = 0;
+    float pendF[3] = {0, 0, 1};
+    float pendU[3] = {0, 1, 0};
+    int pend = 0;
+    uint64_t switches = 0;
+    void take(const float f[3], const float u[3], double now) {
+        for (int i = 0; i < 3; ++i) { fwd[i] = f[i]; up[i] = u[i]; }
+        at = now;
+        have = true;
+        pend = 0;
+    }
+    bool accept(const float f[3], const float u[3], double now) {
+        if (!finite3(f) || !finite3(u)) return false;
+        if (!have || now - at >= 0.7 || now <= at) { take(f, u, now); return true; }
+        const double lim = 5.0 + 400.0 * (now - at);
+        if (angleDeg(f, fwd) <= lim && angleDeg(u, up) <= lim) { take(f, u, now); return true; }
+        if (pend > 0 && angleDeg(f, pendF) < 4.0 && angleDeg(u, pendU) < 4.0) ++pend;
+        else {
+            for (int i = 0; i < 3; ++i) { pendF[i] = f[i]; pendU[i] = u[i]; }
+            pend = 1;
+        }
+        if (pend >= 3) { take(f, u, now); ++switches; return true; }
+        return false;
     }
 };
 

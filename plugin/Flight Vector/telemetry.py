@@ -204,7 +204,7 @@ class _ReadOnlyMapping:
 class TelemetryReader:
     """Opens the named mapping lazily and returns stable snapshots."""
 
-    def __init__(self, name: str = MAPPING_NAME, max_age_seconds: float = 0.5):
+    def __init__(self, name: str = MAPPING_NAME, max_age_seconds: float = 1.25):
         self.name = name
         self.max_age_seconds = max_age_seconds
         self._map: _ReadOnlyMapping | None = None
