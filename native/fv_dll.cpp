@@ -785,20 +785,23 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         if (pick == 2) ++g_predictedFrames;   // pick 3 (held swing) is counted where it is made
     }
     // The centre fit only needs the ship's rotation. The camera is rigidly attached (flown 2026-12-11: ship forward and camera
-    // forward within 0.3 deg median, 8 deg p99), and its axes are present on the very first camera sample, unlike the pool's
-    // quaternion which can be missing for minutes (a settlement, supercruise, or before the pool group is learned). Use the
-    // camera-derived quaternion until the pool's is available, so the offset is learned on the first turn instead of later.
+    // forward within 0.3 deg median, 8 deg p99), and its axes are present on every camera sample, unlike the pool's quaternion
+    // which can be missing for minutes (a settlement, supercruise, or before the pool group is learned).
+    //
+    // Always the camera's rotation, never the pool's: the offset r is only meaningful in the frame it was learned in. Switching
+    // between the two per frame (the pool's when a group was picked, the camera's otherwise) mixed two frames inside one fit
+    // window, and applied an r learned against one to the other: on ED-UP 0.24.3 RC1 (log 2026-12-12) the picked "ship" was a
+    // 2-3 part group 17-19 m away with the camera 39 deg off its place, so each time that group came or went eye - R r jumped by
+    // up to 2|r| (about 30 m for r = 15 m) in one frame, and the 0.15 s direction slope read that as the ship flying sideways:
+    // the arrow forgetting which way the ship was going, only on the frames the pool happened to find a group.
     uint32_t fitQ[2];
-    if (pick >= 0) {
-        fitQ[0] = g_ship.quat[0]; fitQ[1] = g_ship.quat[1];
-    } else {
+    {
         float cq[4];
         cameraQuat(c, cq);
         fv::packQuat(cq, fitQ);
     }
     g_center.add(now, c.eye, fitQ);
     g_center.fit();
-    // Apply the learned offset whenever it exists, even on frames with no pool quaternion (the camera quaternion then stands in).
     if (g_cfg.useCentre) g_center.center(c.eye, fitQ, track);
     else g_offset.reset();
     g_velocity.add(track, now);

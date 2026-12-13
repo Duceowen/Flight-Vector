@@ -418,6 +418,8 @@ void faOffTests() {
         float ve[3], vc[3];
         if (i > 100 && eyeV.get(ve, nullptr, 0.12) && centreV.get(vc, nullptr, 0.12)) {
             const float z[3] = {0, 0, 1};
+            const float ne = std::sqrt(fv::dot3(ve, ve)), nc = std::sqrt(fv::dot3(vc, vc));   // angleDeg takes unit vectors
+            for (int k = 0; k < 3; ++k) { ve[k] /= ne; vc[k] /= nc; }
             const double ae = fv::angleDeg(ve, z), ac = fv::angleDeg(vc, z);
             worstEye = std::fmax(worstEye, ae);
             worstCentre = std::fmax(worstCentre, ac);
@@ -427,6 +429,51 @@ void faOffTests() {
           "the fit recovers the eye's offset in FA-off");
     check(worstEye > 0.5, "the eye's velocity swings with the ship in FA-off");
     check(worstCentre < 0.2, "the centre's velocity stays fixed in world as the ship turns");
+}
+
+void mixedRotationTests() {
+    // ED-UP 0.24.3 RC1 (log 2026-12-12): the DLL fed the centre fit the pool's quaternion on frames where a pool group was picked and
+    // the camera's otherwise, and the picked group was another object (17-19 m away, the camera 39 deg off its place). This replays
+    // that: the camera turns with the ship and the ship flies +z at 300 m/s; once the offset has been learned (as it had, 15 m, in
+    // that log) a foreign rotation is offered for 10 frames in every 40. Fed only the camera's rotation the centre's direction holds;
+    // fed the mix it swings far off.
+    const float r[3] = {12.0f, 9.0f, -0.7f};
+    float foreign[4];
+    axisAngle(0.3f, 1.0f, 0.2f, 39.0f, foreign);
+    for (int mixed = 0; mixed < 2; ++mixed) {
+        fv::CenterFit cf;
+        fv::Velocity cv;
+        double worst = 0;
+        for (int i = 0; i < 400; ++i) {
+            const double tt = i / 60.0;
+            float q[4], yaw[4], cam[4];
+            axisAngle(1, 0, 0, static_cast<float>(40.0 * tt), q);
+            axisAngle(0, 1, 0, static_cast<float>(25.0 * tt), yaw);
+            qmul(yaw, q, cam);
+            uint32_t camB[2], forB[2];
+            packQuat(cam, camB);
+            packQuat(foreign, forB);
+            float qu[4], w[3];
+            fv::unpackQuat(camB, qu);
+            fv::turn(qu, r, w);
+            const float eye[3] = {w[0], w[1], 300.0f * static_cast<float>(tt) + w[2]};
+            const uint32_t* fed = (mixed && i >= 150 && (i % 40) >= 30) ? forB : camB;
+            cf.add(tt, eye, fed);
+            cf.fit();
+            float cpos[3];
+            cf.center(eye, fed, cpos);
+            cv.add(cpos, tt);
+            float v[3];
+            if (i > 120 && cv.slope(v, 0.15)) {
+                const float z[3] = {0, 0, 1};
+                const float nv = std::sqrt(fv::dot3(v, v));
+                for (int k = 0; k < 3; ++k) v[k] /= nv;
+                worst = std::fmax(worst, fv::angleDeg(v, z));
+            }
+        }
+        if (mixed) check(worst > 10.0, "a rotation that switches source frame by frame swings the centre's direction (the RC1 bug)");
+        else check(worst < 1.0, "the camera's rotation alone keeps the centre's direction along the travel");
+    }
 }
 void followTests() {
     // Prediction: 4 degrees a step about x, carried 2.5 steps on.
@@ -531,6 +578,8 @@ int main() {
     pairTests();
     offsetTests();
     centerTests();
+    faOffTests();
+    mixedRotationTests();
     followTests();
     cameraPickTests();
     std::printf("fv_core_test: %d checks, %d failed\n", g_checks, g_failed);
