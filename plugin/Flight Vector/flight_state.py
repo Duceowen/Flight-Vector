@@ -107,3 +107,19 @@ class FlightState:
     @property
     def visible(self) -> bool:
         return self.hidden_reason() == ""
+
+
+# How long a speed under the user's threshold has to last before the indicator hides, when it was just clearly moving.
+# One bad sample (and the ~0.3 s dips in the 2026-12-13 flight) must not blank it; a real stop still hides.
+SLOW_HIDE_GRACE_S = 0.4
+
+
+def dip_hides(below_for: float, was_clearly_moving: bool, grace: float = SLOW_HIDE_GRACE_S) -> bool:
+    """True when a speed under the threshold should hide the indicator.
+
+    A ship that was just clearly above the threshold gets `grace` seconds, so a single bad sample does not blank it.
+    Already slow, or never shown this flight: hide at once.
+    """
+    if was_clearly_moving:
+        return below_for >= grace
+    return True
