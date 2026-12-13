@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.4
+
+- The indicator no longer blanks during a boost or a hard brake. The speed was the median of the camera's frame-to-frame
+  steps, and while the speed is changing most of those steps are near-zero repeats of a jittering eye, so the median read
+  as stopped and the overlay hid. The speed is now the slope of the camera position.
+- No more short dropouts or freezes when the camera feed stutters. A rejected eye or a reversed view used to publish
+  nothing for half a second to a second (the plugin then treated the feed as dead), and holding a collapsed speed froze
+  the arrow. A consistent camera is taken after a few frames, and a short gap repeats the last frame instead of going silent.
+- The plugin keeps the last frame for 1.25 seconds instead of 0.5.
+- Tested in the cockpit on the 0.1.4 candidate: boosts, hard braking, and turns no longer drop or freeze the indicator.
+
 ## 0.1.3
 
 - **Fixed for game build 337337:** the arrow and markers now follow the ship through turns and in flight assist off. The
