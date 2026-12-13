@@ -46,6 +46,7 @@ struct Camera {
     float eye[3];                        // row 275, world
     float fx = 0, fy = 0;                // focal scales: fy / fx is the view's aspect
     float cx = 0, cy = 0;                // the projection's centre offsets (TAA jitter): NDC = (fx x / z + cx, fy y / z + cy)
+    float sampleFy = 0;                  // this draw's own vertical scale (row 270 y) when present, else 0
     float aspect() const { return fx > 0 ? fy / fx : 0.0f; }
 };
 
@@ -87,7 +88,16 @@ constexpr unsigned kViewFirstRow = 270;
 constexpr unsigned kViewRows = 14;
 constexpr unsigned kViewEndBytes = (kViewFirstRow + kViewRows) * 16;
 
-inline bool readCameraView(const float v[kViewRows][4], float aspect, Camera& c) {
+// The game's vertical field of view (degrees, Elite's Settings.xml <FOV>) as the projection's vertical scale, 1 / tan(fov / 2).
+inline float fyFromFovDeg(double fovDeg) {
+    if (!(fovDeg > 10.0 && fovDeg < 170.0)) return 0.0f;
+    return static_cast<float>(1.0 / std::tan(fovDeg * 0.5 * 3.14159265358979323846 / 180.0));
+}
+
+// expectFy: the cockpit camera's vertical scale from the game's own FOV setting (0 when unknown). The buffer is also written by the
+// reflection passes around the ship (the same eye, 90 degree views at fixed world orientations: the "camera" frozen in world, or
+// jumping by exactly 90 degrees, in the 2026-12-12 traces). A draw whose own scale is present and not the cockpit's is not the camera.
+inline bool readCameraView(const float v[kViewRows][4], float aspect, Camera& c, float expectFy = 0.0f) {
     for (int i = 0; i < 3; ++i) if (v[4][i] != v[5][i]) return false;
     const float eye[3] = {v[4][0], v[4][1], v[4][2]};
     if (!finite3(eye) || dot3(eye, eye) < 1e-6f) return false;
@@ -95,11 +105,16 @@ inline bool readCameraView(const float v[kViewRows][4], float aspect, Camera& c)
     for (int k = 0; k < 3; ++k) for (int i = 0; i < 3; ++i) b[k][i] = v[6 + k][i];
     for (int k = 0; k < 3; ++k) if (std::fabs(dot3(b[k], b[k]) - 1.0f) > 1e-3f) return false;
     if (std::fabs(dot3(b[0], b[1])) > 1e-3f || std::fabs(dot3(b[0], b[2])) > 1e-3f || std::fabs(dot3(b[1], b[2])) > 1e-3f) return false;
-    // The projection rows come and go with the draws the buffer is reused for; the first plausible scale is kept for the session, so
-    // the markers do not jump between two values.
-    static float cachedFy = 0.0f;
-    if (cachedFy == 0.0f && std::isfinite(v[0][1]) && v[0][1] > 0.5f && v[0][1] < 5.0f) cachedFy = v[0][1];
-    const float fy = cachedFy > 0.0f ? cachedFy : 0.57735027f;
+    c.sampleFy = (std::isfinite(v[0][1]) && v[0][1] > 0.2f && v[0][1] < 8.0f) ? v[0][1] : 0.0f;
+    float fy;
+    if (expectFy > 0.0f) {
+        fy = expectFy;
+    } else {
+        // No FOV setting: the first plausible scale is kept for the session (the old behaviour; it can latch a reflection pass's 90 deg).
+        static float cachedFy = 0.0f;
+        if (cachedFy == 0.0f && c.sampleFy > 0.5f && c.sampleFy < 5.0f) cachedFy = c.sampleFy;
+        fy = cachedFy > 0.0f ? cachedFy : 0.57735027f;
+    }
     for (int i = 0; i < 3; ++i) {
         c.right[i] = b[0][i];
         c.up[i] = b[1][i];

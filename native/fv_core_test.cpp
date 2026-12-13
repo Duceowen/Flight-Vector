@@ -431,6 +431,21 @@ void faOffTests() {
     check(worstCentre < 0.2, "the centre's velocity stays fixed in world as the ship turns");
 }
 
+void fovTests() {
+    check(closeTo(fv::fyFromFovDeg(67.0), 1.5108f, 0.001f), "Elite's 67 degree FOV is a vertical scale of 1.511");
+    check(fv::fyFromFovDeg(0.0) == 0.0f, "no FOV, no scale");
+    // Rows 270..283: row 270 y the draw's vertical scale, rows 274/275 the eye, 276..278 right, up, forward.
+    float v[fv::kViewRows][4] = {};
+    v[0][1] = 0.99078f;                                   // a reflection pass's 90 degree view
+    for (int r = 4; r <= 5; ++r) { v[r][0] = 10.0f; v[r][1] = 20.0f; v[r][2] = 30.0f; }
+    v[6][0] = 1.0f; v[7][1] = 1.0f; v[8][2] = 1.0f;
+    fv::Camera c;
+    check(fv::readCameraView(v, 2.389f, c, fv::fyFromFovDeg(67.0)), "the rows read with a known FOV");
+    check(closeTo(c.fy, 1.5108f, 0.001f) && closeTo(c.fx, 1.5108f / 2.389f, 0.001f), "the known FOV, not the draw's own scale, places the markers");
+    check(closeTo(c.sampleFy, 0.99078f, 1e-5f), "the draw's own scale is kept for the caller to judge");
+    check(std::fabs(c.sampleFy / fv::fyFromFovDeg(67.0) - 1.0f) > 0.05f, "a 90 degree view is told apart from a 67 degree cockpit");
+}
+
 void mixedRotationTests() {
     // ED-UP 0.24.3 RC1 (log 2026-12-12): the DLL fed the centre fit the pool's quaternion on frames where a pool group was picked and
     // the camera's otherwise, and the picked group was another object (17-19 m away, the camera 39 deg off its place). This replays
@@ -580,6 +595,7 @@ int main() {
     centerTests();
     faOffTests();
     mixedRotationTests();
+    fovTests();
     followTests();
     cameraPickTests();
     std::printf("fv_core_test: %d checks, %d failed\n", g_checks, g_failed);

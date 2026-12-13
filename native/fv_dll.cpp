@@ -28,6 +28,8 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -120,7 +122,7 @@ void openTrace() {
     if (g_trace)
         std::fputs("kind,t,fx,fy,fz,ux,uy,uz,qx,qy,qz,qw,members,nearest,pick,swing,speed,pool_age_ms,"
                                     "vx,vy,vz,pro_u,pro_v,ret_u,ret_v,view_x,view_y,view_z,ship_x,ship_y,ship_z,"
-                                    "cam_fx,cam_fy,cam_cx,cam_cy,step_mps\n", g_trace);
+                                    "cam_fx,cam_fy,cam_cx,cam_cy,step_mps,sample_fy,eye_x,eye_y,eye_z\n", g_trace);
 }
 
 double nowSeconds() {
@@ -143,7 +145,34 @@ struct Config {
     bool trace = false;               // [probe] trace: write fv_trace_*.csv (a per-frame record for troubleshooting; off by default)
     bool cameraAsShip = true;         // [probe] camera_as_ship: the cockpit camera's own axes stand in for the ship's rotation
     bool renderdocWatch = false;      // [probe] renderdoc_watch: a capture_now file in flight_vector_logs triggers a RenderDoc capture
+    double fovDeg = 0.0;              // [probe] fov: the cockpit's vertical field of view in degrees; 0 = read Elite's Settings.xml <FOV>
+    const char* fovFrom = "none";
 } g_cfg;
+float g_expectFy = 0.0f;              // 1 / tan(fov / 2) for the cockpit camera; 0 when no FOV is known
+uint64_t g_fovRejected = 0, g_fovUnknown = 0;   // per 5 s: draws refused for another view's scale; accepted with no scale of their own
+// The vertical scales the camera rows carried in the last 5 s (0 = none), for telling the cockpit's from the reflection passes'.
+struct FyBin { float fy; uint64_t n; };
+FyBin g_fyBins[8] = {};
+void noteFyScale(float fy) {
+    const float key = std::round(fy * 100.0f) / 100.0f;
+    for (FyBin& b : g_fyBins) if (b.n && b.fy == key) { ++b.n; return; }
+    for (FyBin& b : g_fyBins) if (!b.n) { b.fy = key; b.n = 1; return; }
+}
+
+// Elite's own FOV setting: %LOCALAPPDATA%\Frontier Developments\Elite Dangerous\Options\Graphics\Settings.xml, <FOV>67.000000</FOV>.
+double readEliteFov() {
+    wchar_t base[MAX_PATH] = {};
+    if (!GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH)) return 0.0;
+    const std::wstring path = std::wstring(base) + L"\\Frontier Developments\\Elite Dangerous\\Options\\Graphics\\Settings.xml";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return 0.0;
+    char buf[16384] = {};
+    const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    const char* p = std::strstr(buf, "<FOV>");
+    return p ? std::atof(p + 5) : 0.0;
+}
 
 using CreateDeviceFn = decltype(&D3D11CreateDevice);
 using CreateDeviceAndSwapChainFn = decltype(&D3D11CreateDeviceAndSwapChain);
@@ -168,6 +197,14 @@ void readConfig() {
     g_cfg.trace = GetPrivateProfileIntW(L"probe", L"trace", 0, ini.c_str()) != 0;
     g_cfg.cameraAsShip = GetPrivateProfileIntW(L"probe", L"camera_as_ship", 1, ini.c_str()) != 0;
     g_cfg.renderdocWatch = GetPrivateProfileIntW(L"probe", L"renderdoc_watch", 0, ini.c_str()) != 0;
+    GetPrivateProfileStringW(L"probe", L"fov", L"0", v, MAX_PATH, ini.c_str());
+    g_cfg.fovDeg = _wtof(v);
+    g_cfg.fovFrom = "flight_vector.ini";
+    if (!(g_cfg.fovDeg > 10.0)) {
+        g_cfg.fovDeg = readEliteFov();
+        g_cfg.fovFrom = g_cfg.fovDeg > 10.0 ? "Elite Settings.xml" : "none";
+    }
+    g_expectFy = fv::fyFromFovDeg(g_cfg.fovDeg);
 }
 
 bool samePath(const std::wstring& a, const std::wstring& b) {
@@ -252,6 +289,8 @@ BOOL CALLBACK initOnce(PINIT_ONCE, PVOID, PVOID*) {
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     logLine("Flight Vector %s started in %S (dir %S); publish=%s; ship parts looked for within %.1f m of the eye", FV_VERSION,
             exe, g_dir.c_str(), g_cfg.publish ? "on" : "off", g_cfg.maxDistance);
+    logLine("field of view: %.2f deg vertical from %s, scale %.4f; draws whose own scale differs by over 5%% are not the cockpit camera",
+            g_cfg.fovDeg, g_cfg.fovFrom, g_expectFy);
     loadNext();
     if (g_cfg.renderdocWatch) std::thread(renderdocWatchLoop).detach();
     return TRUE;
@@ -520,6 +559,21 @@ void report(double now) {
             static_cast<unsigned long long>(g_center.rejectedTurn), static_cast<unsigned long long>(g_center.rejectedSolve),
             static_cast<unsigned long long>(g_center.rejectedR));
     g_center.fits = g_center.rejected = g_center.rejectedFew = g_center.rejectedTurn = g_center.rejectedSolve = g_center.rejectedR = 0;
+    {
+        char text[400];
+        size_t used = 0;
+        text[0] = 0;
+        for (const FyBin& b : g_fyBins) {
+            if (!b.n || used + 1 >= sizeof(text)) continue;
+            const int w = std::snprintf(text + used, sizeof(text) - used, " %.2f(%.0fdeg)x%llu", b.fy,
+                                        b.fy > 0 ? 2.0 * std::atan(1.0 / b.fy) * 57.29577951308232 : 0.0, static_cast<unsigned long long>(b.n));
+            if (w > 0) used += static_cast<size_t>(w);
+        }
+        logLine("  field of view: refused (another view's scale)=%llu, accepted with no scale of their own=%llu; scales seen:%s",
+                static_cast<unsigned long long>(g_fovRejected), static_cast<unsigned long long>(g_fovUnknown), text);
+        g_fovRejected = g_fovUnknown = 0;
+        for (FyBin& b : g_fyBins) b = FyBin{};
+    }
     g_otherNear = g_sameFrame = 0;
     g_offset.picks[0] = g_offset.picks[1] = 0;
     logLine("  camera's place in the ship: %s fwd=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f)", g_cis.have ? "learned" : "not yet",
@@ -564,8 +618,13 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     const double now = nowSeconds();
     refreshAspect(now);
     fv::Camera c;
-    if (!fv::readCameraView(v, g_wantAspect, c)) { ++g_sceneRejected; g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed); return; }
+    if (!fv::readCameraView(v, g_wantAspect, c, g_expectFy)) { ++g_sceneRejected; g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed); return; }
     g_counters[cRowsGood].fetch_add(1, std::memory_order_relaxed);
+    noteFyScale(c.sampleFy);
+    // Not the cockpit camera: this draw carries its own vertical scale and it is not the game's FOV (the reflection passes around the
+    // ship are 90 degree views with the cockpit's eye; flown 2026-12-12 the "camera" froze in world or jumped by exactly 90 degrees).
+    if (g_expectFy > 0.0f && c.sampleFy > 0.0f && std::fabs(c.sampleFy / g_expectFy - 1.0f) > 0.05f) { ++g_fovRejected; return; }
+    if (c.sampleFy == 0.0f) ++g_fovUnknown;
     // Axis mapping, re-read live from flight_vector.ini [probe] every 2 s, so which way is which can be settled without restarting.
     static int liveMap[4] = {-1, -1, -1, -1};
     static double mapAt = 0;
@@ -861,12 +920,12 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
             if (g_trace) {
                 float qq[4] = {0, 0, 0, 0};
                 if (pick >= 0) fv::unpackQuat(q, qq);
-                std::fprintf(g_trace, "C,%.4f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%d,%.2f,%d,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f,%.5f,%.5f,%.1f\n", now,
+                std::fprintf(g_trace, "C,%.4f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%d,%.2f,%d,%.2f,%.1f,%.1f,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.5f,%.5f,%.5f,%.5f,%.1f,%.5f,%.3f,%.3f,%.3f\n", now,
                              c.forward[0], c.forward[1], c.forward[2], c.up[0], c.up[1], c.up[2], qq[0], qq[1], qq[2], qq[3], g_ship.members,
                              g_ship.nearest, pick, pick >= 0 ? g_cis.swing(q, c.forward, c.up) : -1.0, g_speed.speed(),
                              g_ship.valid ? (now - g_ship.at) * 1000.0 : -1.0, v[0], v[1], v[2], out.progradeU, out.progradeV,
                              out.retrogradeU, out.retrogradeV, out.view[0], out.view[1], out.view[2], out.shipDirection[0],
-                             out.shipDirection[1], out.shipDirection[2], c.fx, c.fy, c.cx, c.cy, stepSpeed);
+                             out.shipDirection[1], out.shipDirection[2], c.fx, c.fy, c.cx, c.cy, stepSpeed, c.sampleFy, c.eye[0], c.eye[1], c.eye[2]);
                 ++g_traceRows;
             }
         }
@@ -1166,7 +1225,7 @@ void noteBytes(ID3D11Resource* res, const ResInfo& info, const uint8_t* data, si
         float v[fv::kViewRows][4];
         if (byteOffset != 0 || bytes < fv::kViewEndBytes || !safeCopy(v, data + fv::kViewFirstRow * 16, sizeof(v))) return;
         fv::Camera c;
-        if (!fv::readCameraView(v, 1.0f, c)) {
+        if (!fv::readCameraView(v, 1.0f, c, g_expectFy)) {
             g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed);
             return;
         }
