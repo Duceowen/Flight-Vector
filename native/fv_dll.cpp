@@ -396,8 +396,8 @@ struct ShipTrack {
 fv::NearRecord g_near[512];
 fv::Velocity g_velocity;
 fv::DirectionFilter g_dirFilter;     // a short low-pass on the velocity's direction (the eye's noise, not the ship's)
-float g_lastGoodVel[3] = {0, 0, 0};   // the last velocity worth showing, to coast through a window reset
-double g_lastGoodVelAt = 0;
+fv::VelocityHold g_velHold;          // repeats the last believable velocity through one bad frame, not through a real stop
+uint64_t g_collapseFrames = 0;       // frames whose step-median said "stopped" while the position fit said the ship was moving
 float g_prevEyePos[3] = {0, 0, 0};    // the sample before, for the raw step speed in the trace
 double g_prevEyeAt = 0;
 bool g_havePrevEye = false;
@@ -505,6 +505,11 @@ void report(double now) {
             static_cast<unsigned long long>(g_dupes), g_wantAspect, g_speed.speed(), g_speed.seconds, static_cast<unsigned long long>(g_speed.steps),
             static_cast<unsigned long long>(g_speed.jumps), g_haveCam ? g_cam.eye[0] : 0.f, g_haveCam ? g_cam.eye[1] : 0.f,
             g_haveCam ? g_cam.eye[2] : 0.f, static_cast<unsigned long long>(g_faults));
+    logLine("5s: velocity step-median read as stopped while the ship was moving: %llu frames (published from the position fit, so the "
+            "indicator stayed up); held the last good velocity through a glitch: %llu frames",
+            static_cast<unsigned long long>(g_collapseFrames), static_cast<unsigned long long>(g_velHold.held));
+    g_collapseFrames = 0;
+    g_velHold.held = 0;
     for (auto& kv : g_stats) {
         BufferStats& b = kv.second;
         const uint64_t mapsTotal = b.maps[0] + b.maps[1] + b.maps[2] + b.maps[3] + b.maps[4] + b.maps[5];
@@ -752,8 +757,8 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         g_ship.count = 0;
         g_offset.reset();
         g_center.reset();
-        // Keep the last good velocity and its timestamp: a brief camera stall while flying fast (log 2026-12-12: five
-        // one-second gaps in a row) is not a stop, and clearing the coast here made the plugin hide the arrow at speed.
+        // Keep the held velocity: a brief camera stall while flying fast (log 2026-12-12: five one-second gaps in a row)
+        // is not a stop, and clearing it here made the plugin hide the arrow at speed. The window itself is stale and goes.
         g_velocity.reset();
         g_dirFilter.reset();
         g_havePrevEye = false;
@@ -879,35 +884,24 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     g_velocity.add(track, now);
     if (g_cfg.publish) {
         openShared();
-        // Speed over the half second (single frames' steps swing), direction over the last 0.12 s: a half-second direction lags a
-        // turn by a quarter second, which drew the arrow drifting while turning (flown 2026-12-05).
-        float v[3], vs[3];
-        bool haveVel = g_velocity.get(v);
-        if (haveVel && g_velocity.slope(vs, 0.15)) {
-            const float sl = std::sqrt(fv::dot3(v, v)), ss = std::sqrt(fv::dot3(vs, vs));
-            if (ss > 1e-3f) for (int i = 0; i < 3; ++i) v[i] = vs[i] / ss * sl;
+        // Speed from the position fit, direction from its last 0.15 s (fv::readVelocity). The old combination took the
+        // median of the per-frame steps as the speed: while boosting or braking, most of those steps are near-zero repeats
+        // of a jittering eye, the median collapses to 0, and the plugin's deadzone hides the indicator until the speed settles.
+        float v[3], med[3];
+        bool haveVel = fv::readVelocity(g_velocity, v);
+        if (haveVel && g_velocity.get(med)) {
+            const float published = std::sqrt(fv::dot3(v, v)), median = std::sqrt(fv::dot3(med, med));
+            if (median < 15.0f && published > 40.0f) ++g_collapseFrames;
         }
         float vd[3];
         if (haveVel && g_dirFilter.update(v, now, vd)) {
             const float sl = std::sqrt(fv::dot3(v, v));
             for (int i = 0; i < 3; ++i) v[i] = vd[i] * sl;
         }
-        // A reset (a re-anchor, a view pair too far apart) empties the window for a few frames, and the plugin read the
-        // missing velocity as "not moving" and dropped the arrow and markers. Coast on the last good velocity for 0.1 s;
-        // A window reset after a boost (a step over kMaxStepSpeed) publishes speed 0, which the plugin's deadzone hides as a
-        // lost ship (log 2026-12-12: 300+ below-deadzone frames in 5 s while the game was in flight). The last good velocity is
-        // still what the ship was doing a moment ago; coast on it until real samples return. A genuine full stop is caught by
-        // the plugin's own deadzone, which is what the user configures.
-        const float speedNow = std::sqrt(fv::dot3(v, v));
-        const double coastFor = 2.0;
-        if ((!haveVel || speedNow < 5.0f) && g_lastGoodVelAt > 0 && now - g_lastGoodVelAt < coastFor &&
-            std::sqrt(fv::dot3(g_lastGoodVel, g_lastGoodVel)) > 30.0f) {
-            for (int i = 0; i < 3; ++i) v[i] = g_lastGoodVel[i];
-            haveVel = true;
-        } else if (haveVel) {
-            for (int i = 0; i < 3; ++i) g_lastGoodVel[i] = v[i];
-            g_lastGoodVelAt = now;
-        }
+        // A reset empties the window for a few frames, and a single nonsense sample used to publish speed 0, which the
+        // plugin's deadzone hides as a lost ship. Repeat the last believable velocity through that. A real stop is a slope
+        // that falls frame by frame, and that is published, so the deadzone still hides the indicator once the ship is slow.
+        haveVel = g_velHold.apply(v, haveVel, now, v);
         if (!haveVel) v[0] = v[1] = v[2] = 0.0f;   // the trace must not print an uninitialized velocity
         float r6[6][4];
         std::memcpy(r6, rows, sizeof(r6));

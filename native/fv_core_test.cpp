@@ -604,6 +604,114 @@ void cameraPickTests() {
     fv::describeGroups(recs, 5, cis, fW, uW, nullptr, text, sizeof(text));
     check(std::string(text).find("[m=3") == 0, "the log lists the largest group first");
 }
+
+float speedOf(const float v[3]) { return std::sqrt(fv::dot3(v, v)); }
+
+// The camera is read several times a frame. In a boost or a hard brake the repeats are not byte-identical (the eye jitters),
+// so each one is kept, and the real movement lands in one step of the group. That step can also exceed kMaxStepSpeed and be
+// dropped. The median of the steps is then ~0 and the overlay hides; the position slope is the speed the ship actually has.
+void dropoutTests() {
+    const double dt = 1.0 / 90.0;
+    fv::Velocity vel;
+    float worstPublished = 1.0e9f, worstMedian = 0.0f;
+    int seen = 0;
+    double pos = 0.0, shown = 0.0;
+    for (int i = 0; i < 250; ++i) {
+        const double t = i * dt;
+        const double spd = t < 1.0 ? 300.0 : (t < 1.4 ? 300.0 + 500.0 * ((t - 1.0) / 0.4) : 800.0);
+        pos += spd * dt;
+        // The eye moves on every third read. The reads in between repeat it, a couple of centimetres off, which is what a
+        // boost does to samples that used to be byte-identical and were therefore dropped.
+        if (i % 3 == 0) shown = pos;
+        const float eye[3] = {i % 3 ? 0.02f : 0.0f, i % 3 == 2 ? -0.01f : 0.0f, static_cast<float>(shown)};
+        vel.add(eye, t);
+        if (t < 1.15 || spd < 400.0) continue;
+        float published[3], median[3];
+        const bool haveP = fv::readVelocity(vel, published);
+        const bool haveM = vel.get(median);
+        check(haveP && haveM, "both estimators answer during a boost with repeated eye samples");
+        if (!haveP || !haveM) return;
+        const float ps = speedOf(published), ms = speedOf(median);
+        if (ps < worstPublished) worstPublished = ps;
+        if (ms > worstMedian) worstMedian = ms;
+        ++seen;
+    }
+    check(seen > 50, "the boost was sampled");
+    check(worstMedian < 15.0f, "the step median collapses toward 0 while boosting (the old speed, which the deadzone hides)");
+    check(worstPublished > 200.0f, "the published speed stays on the boost, well above the deadzone");
+
+    // Same pattern while slowing hard from 600 m/s: still fast, so the indicator must stay up.
+    fv::Velocity brake;
+    pos = 0.0;
+    shown = 0.0;
+    float slowest = 1.0e9f;
+    for (int i = 0; i < 200; ++i) {
+        const double t = i * dt;
+        const double spd = t < 1.0 ? 600.0 : std::max(80.0, 600.0 - 700.0 * (t - 1.0));
+        pos += spd * dt;
+        if (i % 3 == 0) shown = pos;
+        const float eye[3] = {i % 3 ? 0.015f : 0.0f, 0.0f, static_cast<float>(shown)};
+        brake.add(eye, t);
+        if (t < 1.1 || spd < 200.0) continue;
+        float published[3];
+        check(fv::readVelocity(brake, published), "a hard brake still has a velocity");
+        slowest = std::min(slowest, speedOf(published));
+    }
+    check(slowest > 120.0f, "slowing hard does not publish a near-stop while the ship is still fast");
+
+    // Two eyes a fixed distance apart, ship not moving: the steps alternate by hundreds of m/s. The slope is ~0.
+    fv::Velocity hover;
+    const float hop = static_cast<float>(783.0 * dt);
+    float hoverPub = 0.0f, hoverMed = 0.0f;
+    bool hoverOk = true;
+    for (int i = 0; i < 90; ++i) {
+        const float eye[3] = {(i % 2) ? hop : 0.0f, 0.0f, 0.0f};
+        hover.add(eye, i * dt);
+        float published[3], median[3];
+        if (i > 40 && fv::readVelocity(hover, published) && hover.get(median)) {
+            hoverPub = std::max(hoverPub, speedOf(published));
+            hoverMed = std::max(hoverMed, speedOf(median));
+        } else if (i > 40) {
+            hoverOk = false;
+        }
+    }
+    check(hoverOk, "a hover has both estimates");
+    check(hoverPub < 5.0f, "alternating eyes while hovering publish ~0, so the indicator stays hidden");
+    check(hoverMed > 100.0f, "the step median of that hover reaches the false hundreds of m/s the slope replaces");
+
+    // A real stop, sample by sample, must be believed. One impossible frame in the middle must not be.
+    fv::VelocityHold hold;
+    float out[3];
+    double t = 0.0;
+    for (int i = 0; i < 30; ++i) {
+        const float v[3] = {400.0f, 0.0f, 0.0f};
+        t += dt;
+        check(hold.apply(v, true, t, out) && closeTo(speedOf(out), 400.0f, 1.0f), "cruise is published as cruise");
+    }
+    const float glitch[3] = {0.0f, 0.0f, 0.0f};
+    t += dt;
+    check(hold.apply(glitch, true, t, out) && speedOf(out) > 300.0f, "one frame of speed 0 while fast does not blank the indicator");
+    const float back[3] = {400.0f, 0.0f, 0.0f};
+    t += dt;
+    check(hold.apply(back, true, t, out) && closeTo(speedOf(out), 400.0f, 1.0f), "the next real frame is taken");
+    for (int i = 0; i < 90; ++i) {
+        const float spd = std::max(0.0f, 400.0f - 400.0f * (i / 60.0f));
+        const float v[3] = {spd, 0.0f, 0.0f};
+        t += 1.0 / 60.0;
+        hold.apply(v, true, t, out);
+    }
+    check(speedOf(out) < 5.0f, "a real stop, slowing every frame, is published and the deadzone can hide it");
+
+    // Direction still follows a turn: the long window is mostly the old way, the published vector is the new way.
+    fv::Velocity turn;
+    for (int i = 0; i <= 60; ++i) {
+        const float eye[3] = {i <= 50 ? 3.0f * i : 150.0f, 0.0f, i <= 50 ? 0.0f : 3.0f * (i - 50)};
+        turn.add(eye, i / 60.0);
+    }
+    float turned[3];
+    check(fv::readVelocity(turn, turned) && turned[2] > 100.0f && std::fabs(turned[0]) < 40.0f,
+          "after a turn the published direction is the new one and the speed is still a flight speed");
+}
 }  // namespace
 
 
@@ -615,6 +723,7 @@ int main() {
     swingTests();
     speedTests();
     velocityTests();
+    dropoutTests();
     shipPickTests();
     frameTests();
     directionFilterTests();

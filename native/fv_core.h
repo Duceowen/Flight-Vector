@@ -379,9 +379,9 @@ struct Velocity {
         if (span) *span = t[newest] - t[(head + kCap - n) % kCap];
         return finite3(v);
     }
-    // The least-squares slope of the eye against time over the window (or the last `recent` seconds): a median of steps is
-    // robust to a bad sample but each step carries the whole position noise over one frame, while the fit spreads it over the
-    // window. The direction of travel is what this is for; the median's magnitude stays the speed.
+    // The least-squares slope of the eye against time over the window (or the last `recent` seconds). Each step carries the
+    // whole position noise of one frame; the fit spreads it over the window. This slope, not the median of the steps, is the
+    // speed: see readVelocity.
     bool slope(float v[3], double recent = 0) const {
         if (count < 3) return false;
         const int newest = (head + kCap - 1) % kCap;
@@ -414,10 +414,83 @@ struct Velocity {
     }
 };
 
-// A short low-pass on the velocity's direction. The velocity is a median of per-frame steps, and its direction still moved up
-// to 14.5 degrees in one frame while the ship's own rotation moved 2.4 (trace 2026-12-11): the eye's noise, not the ship.
-// The magnitude is not touched (the speed has its own half-second average). A change too large to be the ship turning (dot
-// below cos 60 degrees) starts again rather than smearing a real jump.
+// The velocity to publish. Magnitude is the slope of position over the whole window; direction is the slope over the last
+// 0.15 s, so a turn is not lagged by a quarter second.
+//
+// It must not be the median of the per-frame steps. The camera buffer is read several times a frame. In steady flight those
+// repeats are the same eye and are dropped, but while boosting or braking the eye jitters by millimetres, so each repeat is a
+// new sample whose step is ~0. Once more than half the window is those repeats, the component-wise median is ~0 and the
+// plugin's deadzone hides the whole indicator, until the speed settles and the repeats become identical again. The positions
+// themselves still advance with the ship, so their slope stays on the true speed. A hover that alternates between two eyes
+// (steps of +783 and -783 m/s, flown 2026-12-10) has slope ~0, which is what the median failed to give.
+inline bool readVelocity(const Velocity& vel, float out[3]) {
+    float full[3], recent[3];
+    const bool haveFull = vel.slope(full);
+    const bool haveRecent = vel.slope(recent, 0.15);
+    if (!haveFull && !haveRecent) return vel.get(out);
+    const float* magSrc = haveFull ? full : recent;
+    const float sl = std::sqrt(dot3(magSrc, magSrc));
+    const float* dirSrc = haveRecent ? recent : full;
+    const float ss = std::sqrt(dot3(dirSrc, dirSrc));
+    if (ss > 1e-3f && sl > 1e-3f) {
+        for (int i = 0; i < 3; ++i) out[i] = dirSrc[i] / ss * sl;
+    } else if (haveFull) {
+        for (int i = 0; i < 3; ++i) out[i] = full[i];
+    } else {
+        for (int i = 0; i < 3; ++i) out[i] = recent[i];
+    }
+    return finite3(out);
+}
+
+// Keeps the last velocity a ship could actually have reached, so one dropped or nonsense frame does not publish "stopped"
+// (the plugin then hides everything below its speed threshold). A real stop still gets through: slowing down frame by frame
+// is adopted, and a reading that stays impossibly low is believed after a third of a second.
+struct VelocityHold {
+    static constexpr float kMaxDecel = 2000.0f;   // m/s^2, above any ship in normal space
+    static constexpr double kGiveUp = 0.35;       // seconds an impossibly low reading must persist before it is believed
+    static constexpr double kGap = 0.5;           // seconds to repeat the last velocity when the window is empty
+    float last[3] = {0, 0, 0};
+    double lastAt = 0;
+    double rejectSince = -1.0;        // < 0 when the current reading is believable
+    bool have = false;
+    uint64_t held = 0;
+    // `v` and `out` may be the same array (the publisher passes one buffer).
+    bool apply(const float v[3], bool haveV, double now, float out[3]) {
+        if (!haveV || !finite3(v)) {
+            if (have && now > lastAt && now - lastAt < kGap) {
+                ++held;
+                for (int i = 0; i < 3; ++i) out[i] = last[i];
+                return true;
+            }
+            have = false;
+            out[0] = out[1] = out[2] = 0.0f;
+            return false;
+        }
+        const float sp = std::sqrt(dot3(v, v));
+        const float prev = have ? std::sqrt(dot3(last, last)) : 0.0f;
+        const double dt = have ? now - lastAt : 0.0;
+        // Cap the interval so a long hitch cannot make any drop look gradual. 2000 m/s^2 over 50 ms is 100 m/s.
+        const float allowed = (dt > 0.0 && dt < 2.0) ? kMaxDecel * static_cast<float>(dt < 0.05 ? dt : 0.05) : 1.0e9f;
+        if (have && prev > 30.0f && sp + 8.0f < prev - allowed) {
+            if (rejectSince < 0.0) rejectSince = now;
+            if (now - rejectSince < kGiveUp) {
+                ++held;
+                for (int i = 0; i < 3; ++i) out[i] = last[i];
+                return true;
+            }
+        }
+        for (int i = 0; i < 3; ++i) last[i] = v[i];
+        for (int i = 0; i < 3; ++i) out[i] = v[i];
+        lastAt = now;
+        have = true;
+        rejectSince = -1.0;
+        return std::isfinite(sp);
+    }
+};
+
+// A short low-pass on the velocity's direction. The eye's noise moved it up to 14.5 degrees in one frame while the ship's
+// own rotation moved 2.4 (trace 2026-12-11). The magnitude is not touched (readVelocity already averaged the speed). A change
+// too large to be the ship turning (dot below cos 60 degrees) starts again rather than smearing a real jump.
 struct DirectionFilter {
     static constexpr double kTau = 0.05;    // seconds
     bool have = false;
