@@ -37,7 +37,6 @@
 #include <vector>
 
 #include "fv_core.h"
-#include "renderdoc_app.h"
 #include "third_party/minhook/include/MinHook.h"
 
 #ifdef _MSC_VER
@@ -76,7 +75,7 @@ void logLine(const char* fmt, ...) {
 }
 
 #ifndef FV_VERSION
-#define FV_VERSION "0.1.1"
+#define FV_VERSION "0.1.3"
 #endif
 
 // Keep the newest `keep` files matching pattern in dir (by name: they start with a timestamp), delete the rest.
@@ -137,14 +136,13 @@ double nowSeconds() {
 struct Config {
     std::wstring nextDll;
     bool publish = true;              // [publish] enabled: write the EIV1 frame the EDMC plugin reads
-    bool useCentre = true;            // [probe] use_turning_centre: velocity from the fitted centre; set 0 to use the eye's own motion
+    bool useCentre = false;           // [probe] use_turning_centre: 1 = velocity from the fitted centre (experimental); 0 = the eye's own motion
     double scanSeconds = 2.0;
     float maxDistance = 40.0f;        // [probe] max_distance: how far from the eye the ship's parts are looked for
     double maxSwing = 30.0;           // [probe] max_swing: a group that puts the camera further than this from its usual place is not the ship
     double maxSwingStep = 3.0;        // [probe] max_swing_step: a group that moves the camera's swing more than this in a frame is not taken
     bool trace = false;               // [probe] trace: write fv_trace_*.csv (a per-frame record for troubleshooting; off by default)
     bool cameraAsShip = true;         // [probe] camera_as_ship: the cockpit camera's own axes stand in for the ship's rotation
-    bool renderdocWatch = false;      // [probe] renderdoc_watch: a capture_now file in flight_vector_logs triggers a RenderDoc capture
     bool clipRows = true;             // [probe] camera_rows: clip (rows 269..274, build 337337's clip matrix) or axes (rows 274..278, the old reader)
     double fovDeg = 0.0;              // [probe] fov: the cockpit's vertical field of view in degrees; 0 = read Elite's Settings.xml <FOV>
     const char* fovFrom = "none";
@@ -186,7 +184,7 @@ void readConfig() {
     GetPrivateProfileStringW(L"chain", L"next_dll", L"", v, MAX_PATH, ini.c_str());
     g_cfg.nextDll = v;
     g_cfg.publish = GetPrivateProfileIntW(L"publish", L"enabled", 1, ini.c_str()) != 0;
-    g_cfg.useCentre = GetPrivateProfileIntW(L"probe", L"use_turning_centre", 1, ini.c_str()) != 0;
+    g_cfg.useCentre = GetPrivateProfileIntW(L"probe", L"use_turning_centre", 0, ini.c_str()) != 0;
     GetPrivateProfileStringW(L"probe", L"scan_seconds", L"2", v, MAX_PATH, ini.c_str());
     g_cfg.scanSeconds = _wtof(v) > 0.2 ? _wtof(v) : 2.0;
     GetPrivateProfileStringW(L"probe", L"max_distance", L"40", v, MAX_PATH, ini.c_str());
@@ -197,7 +195,6 @@ void readConfig() {
     g_cfg.maxSwingStep = _wtof(v) > 0.2 ? _wtof(v) : 3.0;
     g_cfg.trace = GetPrivateProfileIntW(L"probe", L"trace", 0, ini.c_str()) != 0;
     g_cfg.cameraAsShip = GetPrivateProfileIntW(L"probe", L"camera_as_ship", 1, ini.c_str()) != 0;
-    g_cfg.renderdocWatch = GetPrivateProfileIntW(L"probe", L"renderdoc_watch", 0, ini.c_str()) != 0;
     GetPrivateProfileStringW(L"probe", L"camera_rows", L"clip", v, MAX_PATH, ini.c_str());
     g_cfg.clipRows = _wcsicmp(v, L"axes") != 0;
     GetPrivateProfileStringW(L"probe", L"fov", L"0", v, MAX_PATH, ini.c_str());
@@ -255,33 +252,6 @@ INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 CRITICAL_SECTION g_probeLock;
 CRITICAL_SECTION g_hookLock;
 
-// RenderDoc capture on demand: with [probe] renderdoc_watch = 1, creating flight_vector_logs\capture_now makes this DLL trigger a
-// RenderDoc capture of the next frame (RenderDoc must be injected into the game). It lets a capture land at a chosen moment while
-// flying, with no hotkey and no GUI.
-void renderdocWatchLoop() {
-    RENDERDOC_API_1_6_0* api = nullptr;
-    const std::wstring flag = g_dir + L"\\flight_vector_logs\\capture_now";
-    for (;;) {
-        Sleep(250);
-        if (GetFileAttributesW(flag.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        DeleteFileW(flag.c_str());
-        if (!api) {
-            HMODULE rd = GetModuleHandleW(L"renderdoc.dll");
-            if (!rd) { logLine("renderdoc: watch: renderdoc.dll is not injected"); continue; }
-            auto getapi = reinterpret_cast<pRENDERDOC_GetAPI>(GetProcAddress(rd, "RENDERDOC_GetAPI"));
-            if (!getapi || getapi(eRENDERDOC_API_Version_1_6_0, reinterpret_cast<void**>(&api)) != 1 || !api) {
-                logLine("renderdoc: watch: the in-app API is unavailable");
-                continue;
-            }
-            char path[MAX_PATH];
-            WideCharToMultiByte(CP_UTF8, 0, (g_dir + L"\\flight_vector_logs\\rdoc").c_str(), -1, path, MAX_PATH, nullptr, nullptr);
-            api->SetCaptureFilePathTemplate(path);
-        }
-        api->TriggerCapture();
-        logLine("renderdoc: capture triggered");
-    }
-}
-
 BOOL CALLBACK initOnce(PINIT_ONCE, PVOID, PVOID*) {
     InitializeCriticalSection(&g_logLock);
     InitializeCriticalSection(&g_probeLock);
@@ -299,7 +269,6 @@ BOOL CALLBACK initOnce(PINIT_ONCE, PVOID, PVOID*) {
         logLine("camera: axes rows 274..278; field of view %.2f deg vertical from %s, scale %.4f; draws whose own scale differs by over 5%% "
                 "are not the cockpit camera", g_cfg.fovDeg, g_cfg.fovFrom, g_expectFy);
     loadNext();
-    if (g_cfg.renderdocWatch) std::thread(renderdocWatchLoop).detach();
     return TRUE;
 }
 void ensureInit() { InitOnceExecuteOnce(&g_initOnce, initOnce, nullptr, nullptr); }
@@ -1232,39 +1201,8 @@ void notePool(const void* buffer, const uint8_t* bytes, size_t byteCount, uint32
     }
 }
 
-// Diagnostic: the raw bytes of every constant buffer the game writes, saved as flight_vector_logs\cb_*.bin (up to 300 a session, ten
-// a second), with the buffer's identity in the log line, so offline analysis can follow each buffer's values over time.
-void dumpConstantBuffer(const void* res, const ResInfo& info, const uint8_t* data, size_t bytes) {
-    static int dumps = 0;
-    static std::pair<const void*, double> lastAt[32];
-    if (dumps >= 400 || bytes < 64) return;
-    const double now = nowSeconds();
-    std::pair<const void*, double>* slot = nullptr;
-    for (auto& e : lastAt) if (e.first == res) { slot = &e; break; }
-    if (!slot) for (auto& e : lastAt) if (!e.first) { slot = &e; break; }
-    if (!slot) slot = &lastAt[0];
-    if (now - slot->second < 0.5 && slot->first == res) return;
-    *slot = {res, now};
-    const size_t n = bytes < 65536 ? bytes : 65536;
-    std::vector<uint8_t> copy(n);
-    if (!safeCopy(copy.data(), data, n)) return;
-    const int index = ++dumps;
-    wchar_t path[MAX_PATH];
-    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%s\\flight_vector_logs\\cb_%03d_%u.bin", g_dir.c_str(), index, static_cast<unsigned>(n));
-    if (FILE* f = _wfopen(path, L"wb")) {
-        std::fwrite(copy.data(), 1, n, f);
-        std::fclose(f);
-    }
-    const float* fl = reinterpret_cast<const float*>(copy.data());
-    const float r274x = n >= 275 * 16 ? fl[274 * 4] : 0.0f, r274y = n >= 275 * 16 ? fl[274 * 4 + 1] : 0.0f;
-    const float r274z = n >= 275 * 16 ? fl[274 * 4 + 2] : 0.0f;
-    logLine("cb dump %d: res=%p bytes=%u usage=%u bind=0x%X stride=%u row274=(%.2f,%.2f,%.2f)", index, res,
-            static_cast<unsigned>(n), info.desc.Usage, info.desc.BindFlags, info.desc.StructureByteStride, r274x, r274y, r274z);
-}
-
 void noteBytes(ID3D11Resource* res, const ResInfo& info, const uint8_t* data, size_t bytes, uint32_t byteOffset) {
     if (info.kind == Kind::Scene) {
-        if (byteOffset == 0) dumpConstantBuffer(res, info, data, bytes);
         // Most scene-sized constant buffers are not a camera: the structural test runs on a copy, outside the lock.
         if (byteOffset != 0) return;
         fv::Camera c;
@@ -1274,36 +1212,6 @@ void noteBytes(ID3D11Resource* res, const ResInfo& info, const uint8_t* data, si
     if (info.kind == Kind::Scene && byteOffset == 0) noteSceneRows(res, data, bytes);
     else if (info.kind == Kind::Pool && byteOffset % strideOf(info) == 0) notePool(res, data, bytes, byteOffset / strideOf(info), strideOf(info));
     LeaveCriticalSection(&g_probeLock);
-}
-
-// Staging buffers the game keeps mapped (it maps once and writes straight into them), with the mapped pointer from their Map call:
-// the scene camera block is one (ED-UP's mapped read probe names it), so its contents are read through this when it is copied.
-struct MappedSource { ID3D11Resource* res; const uint8_t* data; size_t bytes; };
-MappedSource g_mappedSources[8];
-
-void noteMappedStaging(ID3D11Resource* res, const void* data) {
-    if (!res || !data) return;
-    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-    res->GetType(&dim);
-    if (dim != D3D11_RESOURCE_DIMENSION_BUFFER) return;
-    D3D11_BUFFER_DESC bd{};
-    static_cast<ID3D11Buffer*>(res)->GetDesc(&bd);
-    if (bd.Usage != D3D11_USAGE_STAGING || !(bd.CPUAccessFlags & D3D11_CPU_ACCESS_WRITE) || bd.ByteWidth < 4096 || bd.ByteWidth > 8192)
-        return;
-    for (MappedSource& m : g_mappedSources)
-        if (m.res == res || m.res == nullptr) { m = {res, static_cast<const uint8_t*>(data), bd.ByteWidth}; return; }
-}
-
-// A constant buffer filled by a GPU copy: its contents come from a CPU-written source, which the Unmap hooks never see if it stays
-// mapped. Read the mapped memory we recorded at its Map, and record it as the destination's.
-void readCopySource(ID3D11DeviceContext* ctx, ID3D11Resource* dst, const ResInfo& di, ID3D11Resource* src) {
-    (void)ctx;
-    for (const MappedSource& m : g_mappedSources) {
-        if (m.res != src || !m.data) continue;
-        std::vector<uint8_t> copy(m.bytes);
-        if (safeCopy(copy.data(), m.data, m.bytes)) dumpConstantBuffer(dst, di, copy.data(), m.bytes);
-        return;
-    }
 }
 
 // ---- hooks ----------------------------------------------------------------------------------------------------------------------------
@@ -1374,7 +1282,6 @@ HRESULT STDMETHODCALLTYPE hookMap(ID3D11DeviceContext* self, ID3D11Resource* r, 
     const HRESULT hr = g_map[V](self, r, sub, type, flags, out);
     Spent spent;
     if (SUCCEEDED(hr) && r && out && out->pData && sub == 0 && type != D3D11_MAP_READ) {
-        noteMappedStaging(r, out->pData);
         const ResInfo info = classify(r);
         if (info.kind != Kind::Other) {
             countStat(r, info, static_cast<int>(type), false, false, false, false);
@@ -1435,10 +1342,6 @@ void STDMETHODCALLTYPE hookCopyResource(ID3D11DeviceContext* self, ID3D11Resourc
         Spent spent;
         if (dst) countStat(dst, classify(dst), 0, false, false, true, false);
         if (src) countStat(src, classify(src), 0, false, false, false, true);
-        if (dst && src) {
-            const ResInfo di = classify(dst);
-            if (di.kind == Kind::Scene) readCopySource(self, dst, di, src);
-        }
     }
     g_copyRes[V](self, dst, src);
 }

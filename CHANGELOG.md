@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.3
+
+- **Fixed for game build 337337:** the arrow and markers now follow the ship through turns and in flight assist off. The
+  game update moved the camera data down one row; Flight Vector now reads the camera's full projection (rows 269..274), so
+  its orientation turns with the ship and the markers use the game's real field of view. Before, the direction was only
+  right when flying straight, and the markers sat the wrong distance from the screen centre.
+- Ignores the other views the game draws from your eye (reflection views around the ship, a narrower cockpit pass), which
+  made the indicator jump or freeze.
+- The turning-centre correction is now **off by default** (`use_turning_centre = 0` in `flight_vector.ini`): it could
+  learn a wrong offset and tilt the direction. Set it to 1 to try it.
+- `camera_rows = axes` in `flight_vector.ini` brings back the 0.1.2 camera reader if a game update moves the rows again.
+- Removed debugging code (RenderDoc capture trigger, constant-buffer dumps): the source now builds without RenderDoc.
+- **Needs ED-UP again:** 0.1.2's note about running without ED-UP is withdrawn (that route did not work reliably). Install
+  through ED-UP's `real_dll` chain as the installer does.
+- Tested with ED-UP 0.24.3 RC1 on game build 337337 (flat, Steam, with EDHM).
+
 ## 0.1.2
 
 - **Flight assist off:** the direction of travel is now corrected for the cockpit's swing around the ship's centre. The

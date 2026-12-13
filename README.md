@@ -53,7 +53,7 @@ You need all of these:
 | **EDMC** (Elite Dangerous Market Connector), 5.0 or newer | The plugin that draws the arrow runs inside EDMC. EDMC must be running while you play. | https://github.com/EDCD/EDMarketConnector |
 | **The game in Borderless or Windowed mode** | The arrow is drawn in its own see-through window on top of the game. Exclusive full screen hides it. | In game: Options > Graphics > Display > Fullscreen = Borderless |
 
-Tested with EDMC 6.1.2, ED-UP built in December 2026 (flat mode), on Steam, with and without EDHM chained through ED-UP.
+Tested with EDMC 6.1.2 and ED-UP 0.24.3 RC1 on game build 337337 (flat mode), on Steam, with EDHM chained through ED-UP.
 
 Optional: **EDMC Modern Overlay**. Flight Vector draws by itself and does not need it, but it can draw through Modern Overlay
 instead if you prefer (outlines only).
@@ -276,7 +276,7 @@ the game uses to send data to the graphics card) and reads, without changing any
 - **The camera**: the game sends its camera position and orientation to the GPU every frame. Fitting the camera's position
   over the last fraction of a second gives the ship's velocity: speed and the direction it is really moving. A short filter
   smooths the direction so it doesn't jitter frame to frame.
-- **Flight assist off (the turning centre)**: the camera sits in the cockpit, a few metres from the ship's centre, so when
+- **Flight assist off (the turning centre; optional and off by default, `use_turning_centre = 1` in `flight_vector.ini`)**: the camera sits in the cockpit, a few metres from the ship's centre, so when
   the ship turns the camera swings on an arc and its raw motion is not the ship's travel direction. The DLL learns where
   that centre is by watching how the camera and ship rotate together, then subtracts the swing. The offset is learned once
   and held steady, so in FA-off the indicator keeps pointing along your momentum while you rotate. The ship's rotation
@@ -380,16 +380,15 @@ and ship rotations and file paths on your PC (the game folder), nothing else.
 
 ## Known limitations
 
-- **Needs ED-UP** (as shipped). The installer wires the DLL into ED-UP's chain, which is the supported and tested setup.
-  The DLL itself contains no ED-UP code and could in principle be used as the game's `d3d11.dll` instead (set `[chain]
-  next_dll` to whatever ED-UP or EDHM loaded before, or leave it empty for Windows' own d3d11.dll). That route is
-  **experimental and untested**, is not what the installer does, and needs you to manage the DLL chain by hand.
+- **Needs ED-UP.** The DLL is loaded through ED-UP's `real_dll` chain: that is the only supported and tested setup. (0.1.2's
+  note about loading the DLL as the game's own `d3d11.dll` without ED-UP is withdrawn: that route did not work reliably.)
 - **No VR.** The indicator is drawn on the desktop monitor.
 - **Borderless or windowed only.** Exclusive full screen hides the indicator window.
 - **Very fast rolls and pitches, and hard braking after a boost,** can still cause a little jitter or a brief dropout.
   A higher **Smoothing** helps.
-- **The turning centre is learned from motion**: in FA-off the direction can follow the cockpit until the first turn has
-  given the fit enough data (usually a second or two). After that it stays locked.
+- **The turning-centre correction is experimental and off by default.** When on, it is learned from motion and can settle on
+  a wrong offset, tilting the direction while turning. Without it, the direction includes the cockpit's small swing around
+  the ship's centre during fast rotations.
 - **Markers are hidden when off screen** by design — they are only drawn where the direction actually falls in view.
 - **One monitor:** the indicator follows the game window wherever it is, but it has only been tested on a single monitor.
 - **The defaults** are set for the hologram's place in a 21:9 cockpit view; other aspect ratios may need a nudge.
