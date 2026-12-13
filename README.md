@@ -18,7 +18,7 @@ It is an unofficial fan-made tool, in two parts: a small DLL that runs inside th
 
 *The round heading arrow over the ship hologram (lower right), here with a green HUD colour scheme.*
 
-> Status: **0.1.4.** It works well in testing, but it is new: read the
+> Status: **0.1.5.** It works well in testing, but it is new: read the
 > [known limitations](#known-limitations) and keep the uninstaller handy.
 
 ---
@@ -65,7 +65,7 @@ instead if you prefer (outlines only).
 ## Install with the installer (recommended)
 
 1. **Install ED-UP and EDMC first**, and start the game once with ED-UP so it writes its settings. Then **close the game**.
-2. **Download** `FlightVector-0.1.4.zip` from the [Releases](../../releases) page and **extract it** somewhere (your Downloads
+2. **Download** `FlightVector-0.1.5.zip` from the [Releases](../../releases) page and **extract it** somewhere (your Downloads
    folder is fine). Don't run it from inside the zip.
 3. **Double-click `Install.cmd`.** It opens a window and:
    - finds your game folder (Steam, Epic or Frontier launcher; if it finds more than one it asks which, and if it finds none
@@ -180,7 +180,7 @@ whatever was there) exactly as ED-UP did before.
 
 Start the game and fly in normal space. The arrow appears beside your ship's hologram (lower right of the cockpit view).
 If it doesn't, see [Troubleshooting](#troubleshooting). The game folder now has a `flight_vector_logs` folder; the newest
-`fv_*.log` in it should start with `Flight Vector 0.1.4 started`.
+`fv_*.log` in it should start with `Flight Vector 0.1.5 started`.
 
 ---
 

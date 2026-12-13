@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.5
+
+- Brief false stops no longer hide the arrow while you are still moving fast. A still camera near the ship was being
+  taken as yours, the speed then read as zero, and the speed threshold hid the indicator for a fraction of a second
+  (and once for about a second and a half) at a few hundred metres per second.
+- A ship that was clearly above the speed threshold gets 0.4 s before a slow reading hides the indicator. A real stop
+  that lasts still hides it. Leaving a standstill still waits until you are over the threshold.
+- EDMC now logs one line, `hid while moving`, with the reason, the speed, the threshold, and the speed you had, the
+  moment the indicator does hide after it was moving. The 5 second summary includes the threshold.
+- Tested in the cockpit on the 0.1.5 candidate: no remaining dropouts.
+
 ## 0.1.4
 
 - The indicator no longer blanks during a boost or a hard brake. The speed was the median of the camera's frame-to-frame
