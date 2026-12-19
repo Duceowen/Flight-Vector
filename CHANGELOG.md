@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.6
+
+- Two moving camera views trading for 2–3 frames no longer hide the indicator. Each brief trade used to look like a new
+  camera and trigger a reacquire. A new camera is now taken only after five consecutive agreeing samples
+  (`EyeTrack::kSwitchAfter` raised from 3 to 5). A real camera change latches two frames later; the keepalive covers
+  that short gap.
+- Tested in the cockpit on the 0.1.6 candidate: much fewer dropouts.
+
 ## 0.1.5
 
 - Brief false stops no longer hide the arrow while you are still moving fast. A still camera near the ship was being

@@ -46,7 +46,7 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version 2
 
-$Version   = "0.1.5"
+$Version   = "0.1.6"
 $GameExe   = "EliteDangerous64.exe"
 $DllName   = "d3d11_flightvector.dll"
 $OurIni    = "flight_vector.ini"
