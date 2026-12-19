@@ -23,7 +23,7 @@ except ImportError:
     from planet_up import PlanetUpProbe
 
 PLUGIN_NAME = "Flight Vector"
-VERSION = "0.1.5"
+VERSION = "0.1.6"
 DEFAULTS = {
     "enabled": True,
     "retrograde": True,

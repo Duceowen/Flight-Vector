@@ -511,7 +511,10 @@ inline float cameraMotionAdd(float stepMetres) {
 // which is longer than the plugin waits before hiding.
 struct EyeTrack {
     static constexpr float kMaxSpeed = 2500.0f;
-    static constexpr int kSwitchAfter = 3;
+    // Tuned from flight logs 2026-12-15: two moving camera views trading for 2-3 frames caused a reacquire each time.
+    // Requiring 5 consecutive agreeing samples ignores those brief trades; real camera changes latch 2 frames later,
+    // which the keepalive (noteRejected) already covers for short gaps.
+    static constexpr int kSwitchAfter = 5;
     enum Result { Reject = 0, Accept = 1, Reanchor = 2 };
     bool have = false;
     float last[3] = {0, 0, 0};
