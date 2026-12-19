@@ -773,8 +773,8 @@ void gateTests() {
     for (int i = 1; i <= 5; ++i) {
         const float eye[3] = {80.0f, 0.0f, 6.0f * static_cast<float>(i)};
         const fv::EyeTrack::Result r = latched.propose(eye, i * 0.016);
-        if (r == fv::EyeTrack::Reanchor) { latched.commit(); ++switches; check(i == 3, "the real camera is taken on its third sample"); }
-        else if (i < 3) check(r == fv::EyeTrack::Reject, "the first two samples of a new camera are not taken yet");
+        if (r == fv::EyeTrack::Reanchor) { latched.commit(); ++switches; check(i == 5, "the real camera is taken on its fifth sample"); }
+        else if (i < 5) check(r == fv::EyeTrack::Reject, "the first four samples of a new camera are not taken yet");
         else { check(r == fv::EyeTrack::Accept, "once switched, the new camera is followed"); latched.commit(); }
     }
     check(switches == 1 && std::fabs(latched.last[0] - 80.0f) < 0.1f, "after the switch we follow the new camera");
