@@ -2,8 +2,8 @@
 
 ## MinHook
 
-Flight Vector's DLL includes MinHook (https://github.com/TsudaKageyu/minhook), used to watch a few Direct3D 11 calls.
-The copy in `native/third_party/minhook` is built into `d3d11_flightvector.dll`. Its licence:
+Flight Vector's DLL includes MinHook (https://github.com/TsudaKageyu/minhook), used to watch a few Direct3D 11 and Direct3D 12 calls.
+The copy in `native/third_party/minhook` is built into Flight Vector's `d3d11.dll`. Its licence:
 
 ```
 MinHook - The Minimalistic API Hooking Library for x64/x86

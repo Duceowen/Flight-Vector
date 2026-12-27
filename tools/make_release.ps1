@@ -2,7 +2,7 @@
 $ErrorActionPreference = "Stop"
 $Repo = Split-Path -Parent $PSScriptRoot
 $Version = (Get-Content -LiteralPath (Join-Path $Repo "VERSION") -Raw).Trim()
-$Name = "FlightVector-$Version"
+$Name = "FlightVector-EDUP-Next-$Version"
 $Dist = Join-Path $Repo "dist"
 $Stage = Join-Path $Dist $Name
 
@@ -33,7 +33,8 @@ foreach ($f in @("README.md", "LICENSE", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md
 Copy-Item -LiteralPath (Join-Path $Repo "docs") -Destination (Join-Path $Stage "docs") -Recurse
 foreach ($f in @("Install.cmd", "Uninstall.cmd", "Status.cmd")) { Copy-Item -LiteralPath (Join-Path $Repo "installer\$f") -Destination $Stage }
 Copy-Item -LiteralPath (Join-Path $Repo "installer\Install-FlightVector.ps1") -Destination (Join-Path $Stage "installer")
-Copy-Item -LiteralPath $dll -Destination (Join-Path $Stage "files\game")
+# EDUP:Next has no setting that names a DLL to load: the game loads this one by the name d3d11.dll.
+Copy-Item -LiteralPath $dll -Destination (Join-Path $Stage "files\game\d3d11.dll")
 Copy-Item -LiteralPath (Join-Path $Repo "native\flight_vector.ini") -Destination (Join-Path $Stage "files\game")
 Get-ChildItem -LiteralPath (Join-Path $Repo "plugin\Flight Vector") -Filter "*.py" -File |
     ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $Stage "files\edmc\Flight Vector") }

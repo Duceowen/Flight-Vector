@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0-next.1 (EDUP:Next version, pre-release)
+
+- A separate version for EDUP:Next, which draws the game in Direct3D 12. The DirectX 11 version for ED-UP carries on as 0.1.x.
+- Its own installer: it checks EDUP:Next is there, keeps any other mod's `d3d11.dll` as a backup, and changes no EDUP:Next file.
+
+- Reads the camera from Direct3D 12 when edup-next draws the game. Install the DLL as `d3d11.dll` in the game folder (edup-next
+  ignores that file, but the game still loads it). Only the system's D3D12 functions are watched; edup-next is not touched.
+- Hides at a standstill: cameras left over in recycled memory, and views measured from the cockpit (seen when a side panel
+  opens), are no longer taken for the ship's camera.
+- The prograde and retrograde markers keep the chosen colour; only the arrow turns green or red with the acceleration.
+- Tested against a mock D3D12 program (`native/fv_d3d12_test.cpp`) and flown on edup-next alpha 10 (flat).
+
 ## 0.1.6
 
 - Two moving camera views trading for 2–3 frames no longer hide the indicator. Each brief trade used to look like a new

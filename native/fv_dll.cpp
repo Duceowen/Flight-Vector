@@ -23,6 +23,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d12.h>
+#include <smmintrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -75,7 +77,7 @@ void logLine(const char* fmt, ...) {
 }
 
 #ifndef FV_VERSION
-#define FV_VERSION "0.1.6"
+#define FV_VERSION "0.2.0-next.1"
 #endif
 
 // Keep the newest `keep` files matching pattern in dir (by name: they start with a timestamp), delete the rest.
@@ -135,6 +137,7 @@ double nowSeconds() {
 
 struct Config {
     std::wstring nextDll;
+    std::wstring mapping;             // [publish] mapping: another name for the shared frame (tests)
     bool publish = true;              // [publish] enabled: write the EIV1 frame the EDMC plugin reads
     bool useCentre = false;           // [probe] use_turning_centre: 1 = velocity from the fitted centre (experimental); 0 = the eye's own motion
     double scanSeconds = 2.0;
@@ -183,6 +186,8 @@ void readConfig() {
     wchar_t v[MAX_PATH] = {};
     GetPrivateProfileStringW(L"chain", L"next_dll", L"", v, MAX_PATH, ini.c_str());
     g_cfg.nextDll = v;
+    GetPrivateProfileStringW(L"publish", L"mapping", L"Local\\ED_InertialVector_SHM", v, MAX_PATH, ini.c_str());
+    g_cfg.mapping = v;
     g_cfg.publish = GetPrivateProfileIntW(L"publish", L"enabled", 1, ini.c_str()) != 0;
     g_cfg.useCentre = GetPrivateProfileIntW(L"probe", L"use_turning_centre", 0, ini.c_str()) != 0;
     GetPrivateProfileStringW(L"probe", L"scan_seconds", L"2", v, MAX_PATH, ini.c_str());
@@ -451,11 +456,11 @@ bool g_mapTried = false;
 void openShared() {
     if (g_mapTried) return;
     g_mapTried = true;
-    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, L"Local\\ED_InertialVector_SHM");
+    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, g_cfg.mapping.c_str());
     const bool existed = g_mapping && GetLastError() == ERROR_ALREADY_EXISTS;
     if (g_mapping) g_view = static_cast<fv::Frame*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(fv::Frame)));
     if (g_view) g_stable = existed ? (g_view->sequence + 2u) & ~1u : 0u;
-    logLine("publish: %s Local\\ED_InertialVector_SHM (%s)", g_view ? "writing to" : "COULD NOT open",
+    logLine("publish: %s %S (%s)", g_view ? "writing to" : "COULD NOT open", g_cfg.mapping.c_str(),
             existed ? "it existed already: if ED-UP's own exporter still publishes, turn its diag.inertial_vector_telemetry off" : "created");
 }
 
@@ -495,11 +500,25 @@ void noteRejected(double now) {
 double g_lastReport = 0;
 uint64_t g_scans = 0, g_scannedRecords = 0, g_faults = 0, g_sceneSamples = 0, g_sceneRejected = 0, g_dupes = 0;
 
+// This process's largest visible window: the game's, whatever its class or title.
+BOOL CALLBACK ownWindow(HWND w, LPARAM out) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    RECT rc, best;
+    HWND& have = *reinterpret_cast<HWND*>(out);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(w) || !GetClientRect(w, &rc)) return TRUE;
+    if (!have || (GetClientRect(have, &best) && static_cast<int64_t>(rc.right) * rc.bottom > static_cast<int64_t>(best.right) * best.bottom)) have = w;
+    return TRUE;
+}
+
 void refreshAspect(double now) {
     if (now - g_aspectAt < 2.0) return;
     g_aspectAt = now;
     HWND w = FindWindowW(L"FrontierDevelopmentsAppWinClass", nullptr);
     if (!w) w = FindWindowW(nullptr, L"Elite - Dangerous (CLIENT)");
+    DWORD pid = 0;
+    if (w) GetWindowThreadProcessId(w, &pid);
+    if (pid != GetCurrentProcessId()) { w = nullptr; EnumWindows(ownWindow, reinterpret_cast<LPARAM>(&w)); }
     RECT rc;
     if (w && GetClientRect(w, &rc) && rc.right > 0 && rc.bottom > 0)
         g_wantAspect = static_cast<float>(rc.right) / static_cast<float>(rc.bottom);
@@ -1453,6 +1472,8 @@ void installSystemHooks() {
     logLine("hooks: %d set(s) of system d3d11 functions detoured (throwaway devices released)", g_variantsUsed);
 }
 
+#include "fv_d3d12.h"
+
 }  // namespace
 
 // ---- exports -------------------------------------------------------------------------------------------------------------------------
@@ -1461,7 +1482,7 @@ extern "C" HRESULT WINAPI FV_D3D11CreateDevice(IDXGIAdapter* adapter, D3D_DRIVER
                                                const D3D_FEATURE_LEVEL* levels, UINT count, UINT sdk, ID3D11Device** device,
                                                D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context) {
     ensureInit();
-    installSystemHooks();
+    if (!g_nextRuns) installSystemHooks();   // with edup-next drawing, D3D11 draws nothing: there is nothing to watch
     if (!g_nextCreateDevice) return E_FAIL;
     return g_nextCreateDevice(adapter, type, software, flags, levels, count, sdk, device, level, context);
 }
@@ -1471,9 +1492,35 @@ extern "C" HRESULT WINAPI FV_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* adapter
                                                            const DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap, ID3D11Device** device,
                                                            D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context) {
     ensureInit();
-    installSystemHooks();
+    if (!g_nextRuns) installSystemHooks();   // with edup-next drawing, D3D11 draws nothing: there is nothing to watch
     if (!g_nextCreateDeviceAndSwapChain) return E_FAIL;
     return g_nextCreateDeviceAndSwapChain(adapter, type, software, flags, levels, count, sdk, desc, swap, device, level, context);
+}
+
+// As the game's d3d11.dll this module answers to that name for every caller in the process, so the system's other public exports
+// (overlays and capture tools ask for the 11-on-12 one) are passed on too.
+static FARPROC systemD3D11(const char* name) {
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    HMODULE m = LoadLibraryW((std::wstring(sys) + L"\\d3d11.dll").c_str());
+    return m ? GetProcAddress(m, name) : nullptr;
+}
+extern "C" HRESULT WINAPI FV_D3D11On12CreateDevice(IUnknown* a, UINT b, const D3D_FEATURE_LEVEL* c, UINT d, IUnknown* const* e, UINT f, UINT g,
+                                                   ID3D11Device** h, ID3D11DeviceContext** i, D3D_FEATURE_LEVEL* j) {
+    using Fn = HRESULT(WINAPI*)(IUnknown*, UINT, const D3D_FEATURE_LEVEL*, UINT, IUnknown* const*, UINT, UINT, ID3D11Device**,
+                                ID3D11DeviceContext**, D3D_FEATURE_LEVEL*);
+    static const Fn fn = reinterpret_cast<Fn>(systemD3D11("D3D11On12CreateDevice"));
+    return fn ? fn(a, b, c, d, e, f, g, h, i, j) : E_NOTIMPL;
+}
+extern "C" HRESULT WINAPI FV_DeviceFromDXGI(void* a, void** b) {
+    using Fn = HRESULT(WINAPI*)(void*, void**);
+    static const Fn fn = reinterpret_cast<Fn>(systemD3D11("CreateDirect3D11DeviceFromDXGIDevice"));
+    return fn ? fn(a, b) : E_NOTIMPL;
+}
+extern "C" HRESULT WINAPI FV_SurfaceFromDXGI(void* a, void** b) {
+    using Fn = HRESULT(WINAPI*)(void*, void**);
+    static const Fn fn = reinterpret_cast<Fn>(systemD3D11("CreateDirect3D11SurfaceFromDXGISurface"));
+    return fn ? fn(a, b) : E_NOTIMPL;
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
@@ -1485,6 +1532,11 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         std::wstring p(path);
         const size_t slash = p.find_last_of(L"\\/");
         g_dir = slash == std::wstring::npos ? L"." : p.substr(0, slash);
+        // edup-next makes its D3D11 device from the system DLL, so the exports above may never be called: start from here instead.
+        // (The thread runs once the loader is done; nothing is loaded or hooked inside DllMain.)
+        g_nextRuns = edupNextWillRun();
+        if (g_nextRuns)
+            if (HANDLE t = CreateThread(nullptr, 0, start12, nullptr, 0, nullptr)) CloseHandle(t);
     }
     return TRUE;
 }
