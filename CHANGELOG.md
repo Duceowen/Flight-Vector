@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.7
+
+- The prograde and retrograde markers always keep the colour you choose. They used to take the arrow's green and red as your
+  speed changed, and the shades in between made them look like they were dimming and brightening. The arrow still changes colour.
+
 ## 0.1.6
 
 - Two moving camera views trading for 2–3 frames no longer hide the indicator. Each brief trade used to look like a new

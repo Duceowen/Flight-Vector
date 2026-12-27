@@ -516,7 +516,9 @@ class Overlay:
                 return
         prefs = self.prefs
         win.show_marker(x + w * at[0], y + h * at[1], max(4, int(prefs.get("size", 14))), max(1, int(prefs.get("thickness", 2))),
-                        retro, self._color, float(prefs.get("opacity", 0.6)))
+                        # The colour the player chose, always: the acceleration tint passes through dark shades, which on these thin
+                        # lines looked like the markers dimming and brightening. The arrow keeps the tint.
+                        retro, str(prefs.get("color", "#FF7100")), float(prefs.get("opacity", 0.6)))
 
     def _arrow_inputs(self, frame):
         """(direction (right, up, forward) or None, (x, y) fractions of the game window): locked to the cockpit when the telemetry
