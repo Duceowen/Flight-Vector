@@ -1,6 +1,8 @@
 // A stand-in for a game drawn by a D3D12 renderer, to test the DLL's D3D12 reader outside the game (software adapter, nothing presented).
 // Beside the exe: the DLL as d3d11.dll, flight_vector.ini with [publish] mapping = Local\FV_Test_<mode>, an empty XINPUT9_1_0.dll file and an
-// edup-next-dxil folder. Usage: fv_d3d12_test root|table|copy|none|stop (stop: brakes to a standstill at 4 s)
+// edup-next-dxil folder. Usage: fv_d3d12_test root|table|copy|none|stop|rebase|hitch|zoom
+// stop: brakes to a standstill at 4 s. rebase: the world's origin moves to the ship every 1.3 s, as Elite's does every 5 km.
+// hitch: a frame takes 60 ms every 0.7 s. zoom: the view narrows quickly and widens again, as when a panel is looked at.
 // The camera flies at 220 m/s along a fixed line while it yaws; each frame binds thousands of decoys and a square reflection view.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -8,6 +10,7 @@
 #include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <timeapi.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -29,6 +32,10 @@ static void writeCamera(uint8_t* cb, const float r[3], const float u[3], const f
 
 int main(int argc, char** argv) {
     const char* mode = argc > 1 ? argv[1] : "root";
+    // The modes with events run at a player's 120 frames a second (the event tests depend on how far the ship moves in one).
+    const bool events = !std::strcmp(mode, "rebase") || !std::strcmp(mode, "hitch") || !std::strcmp(mode, "zoom");
+    if (events) timeBeginPeriod(1);
+    const double period = events ? 1.0 / 120 : 1.0 / 60;
     // The import that loads the DLL under test, as the game's does (never called: edup-next makes its D3D11 device from the system DLL).
     volatile auto keep = &D3D11CreateDevice; (void)keep;
     WNDCLASSW wc{}; wc.lpfnWndProc = DefWindowProcW; wc.hInstance = GetModuleHandleW(nullptr); wc.lpszClassName = L"FvMockWindow";
@@ -97,11 +104,19 @@ int main(int argc, char** argv) {
         const double b = std::min(std::max(t - 3.0, 0.0), 1.0);   // braking from 3 s to 4 s
         const double way = !stop ? 220 * t : 220 * (std::min(t, 3.0) + b - b * b / 2);
         // "stop" comes to rest 12 m from the world's origin, as a ship does right after loading in.
-        const float eye[3] = {float((stop ? 0.57 - 770 * dir[0] : 1000) + dir[0] * way), float((stop ? -8.02 - 770 * dir[1] : -300) + dir[1] * way),
+        float eye[3] = {float((stop ? 0.57 - 770 * dir[0] : 1000) + dir[0] * way), float((stop ? -8.02 - 770 * dir[1] : -300) + dir[1] * way),
                               float((stop ? 9.04 - 770 * dir[2] : 50) + dir[2] * way)};
+        const bool rebase = !std::strcmp(mode, "rebase"), hitch = !std::strcmp(mode, "hitch"), zooms = !std::strcmp(mode, "zoom");
+        if (rebase) {
+            static float origin[3] = {0, 0, 0}; static int shifts = 0;
+            if (int(t / 1.3) != shifts) { shifts = int(t / 1.3); for (int i = 0; i < 3; ++i) origin[i] = eye[i] - 5.0f; }
+            for (int i = 0; i < 3; ++i) eye[i] = eye[i] - origin[i] + (shifts ? 0.0f : 2800.0f);
+        }
         static float past[4096][3]; static float pastA[4096];
         std::memcpy(past[frame % 4096], eye, sizeof(eye)); pastA[frame % 4096] = a;
-        const float zoom = float(1.51 * (1.0 + 0.04 * std::sin(1.3 * t)));   // the game's view widens and narrows a little
+        const double in = std::fmod(t, 1.5);                     // zoom: narrower between 0.5 and 1.2 s of every 1.5
+        const double narrow = zooms ? std::min(std::max(std::min((in - 0.5) / 0.15, (1.35 - in) / 0.15), 0.0), 1.0) : 0.0;
+        const float zoom = float(1.51 * (1.0 + 0.04 * std::sin(1.3 * t)) * (1.0 + 0.25 * narrow));   // the game's view widens and narrows a little
         uint8_t* base = cpu + k * frameBytes;
         // The camera's place in the ring moves from frame to frame.
         const UINT64 sceneAt = 512 * 1024 + (frame * 37 % 200) * 8192, cubeAt = sceneAt + 8192;
@@ -163,12 +178,13 @@ int main(int argc, char** argv) {
                 ++checked;
             }
         }
-        const double left = 1.0 / 60 - (now() - t0 - t); if (left > 0) Sleep(DWORD(left * 1000));
+        const double left = (hitch && frame % 84 == 0 ? 0.06 : period) - (now() - t0 - t); if (left > 0) Sleep(DWORD(left * 1000));
     }
     fence->SetEventOnCompletion(frame, ev); WaitForSingleObject(ev, 2000);
     const HRESULT removed = dev->GetDeviceRemovedReason();
     const bool none = !std::strcmp(mode, "none");
-    const bool pass = SUCCEEDED(removed) && (!std::strcmp(mode, "stop") ? view && checked > 50 && worstSpeed < 10.0 : none ? checked == 0 : checked > 100 && missing == 0 && worst < 2.0 && worstSpeed < 6.0);
+    // (at an event a frame or five are held, during which the view goes on turning)
+    const bool pass = SUCCEEDED(removed) && (!std::strcmp(mode, "stop") ? view && checked > 50 && worstSpeed < 10.0 : none ? checked == 0 : checked > 100 && missing == 0 && worst < (events ? 4.0 : 2.0) && worstSpeed < (events ? 25.0 : 6.0));
     std::printf("%s %-5s frames=%llu checked=%d missing=%d worst direction=%.2f deg worst speed error=%.1f m/s submit avg=%.3f max=%.2f ms device=%s\n",
                 pass ? "PASS" : "FAIL", mode, frame, checked, missing, worst, worstSpeed, sumMs / double(frame), maxMs, SUCCEEDED(removed) ? "ok" : "REMOVED");
     return pass ? 0 : 1;

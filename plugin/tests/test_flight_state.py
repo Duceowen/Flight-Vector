@@ -41,6 +41,19 @@ class FlightStateTests(unittest.TestCase):
         self.assertTrue(fs.dip_hides(1.4, True))          # a real second under the threshold still hides
         self.assertTrue(fs.dip_hides(0.0, False))         # spooling up from a stop hides at once
 
+    def test_deadzone_hysteresis_and_fast_grace(self):
+        # Hidden -> needs >= deadzone (2.0) to show; once shown -> stays shown down to 0.6 * deadzone (1.2).
+        self.assertTrue(fs.is_below_deadzone(1.8, 2.0, False))
+        self.assertFalse(fs.is_below_deadzone(2.0, 2.0, False))
+        self.assertFalse(fs.is_below_deadzone(1.5, 2.0, True))
+        self.assertFalse(fs.is_below_deadzone(1.2, 2.0, True))
+        self.assertTrue(fs.is_below_deadzone(1.19, 2.0, True))
+        # When previous speed > 15 m/s, grace stretches from 0.4 s to 0.8 s.
+        self.assertFalse(fs.dip_hides(0.5, True, previous_speed=20.0))
+        self.assertFalse(fs.dip_hides(0.79, True, previous_speed=20.0))
+        self.assertTrue(fs.dip_hides(0.8, True, previous_speed=20.0))
+        self.assertTrue(fs.dip_hides(0.4, True, previous_speed=10.0))
+
     def test_unknown_until_first_status(self):
         s = fs.FlightState()
         self.assertEqual(s.hidden_reason(), "no-status-yet")

@@ -26,6 +26,26 @@ constexpr UINT64 k12SceneBytes = fv::kClipEndBytes;           // a constant buff
 std::atomic<bool> g_12active{false};      // D3D12 is the renderer: a device was made and its functions detoured
 std::atomic<uint64_t> g_12binds{0}, g_12maps{0}, g_12copies{0}, g_12execs{0};
 uint64_t g_12atOrigin = 0, g_12otherView = 0, g_12leftover = 0, g_12minor = 0;
+uint64_t g_12rejFyLow = 0, g_12rejFyHigh = 0, g_12rejAspect = 0;
+float g_12rejFyMin = 999.0f, g_12rejFyMax = 0.0f;
+float g_12activeFy = 0.0f;
+double g_12activeFyAt = 0.0;
+constexpr int kRecentCam12 = 16;
+uint64_t g_12recentCamVa[kRecentCam12] = {};
+int g_12recentCamHead = 0;
+
+bool isRecentCamVa12(uint64_t va) {
+    for (int i = 0; i < kRecentCam12; ++i) {
+        const uint64_t r = g_12recentCamVa[i];
+        if (r && (va >= r ? va - r : r - va) <= 65536ull) return true;
+    }
+    return false;
+}
+void recordRecentCamVa12(uint64_t va) {
+    for (int i = 0; i < kRecentCam12; ++i) if (g_12recentCamVa[i] == va) return;
+    g_12recentCamVa[g_12recentCamHead] = va;
+    g_12recentCamHead = (g_12recentCamHead + 1) % kRecentCam12;
+}
 uint64_t g_12unmappedBy[4][16] = {};       // [route kind][root parameter], under g_probeLock
 uint64_t g_12tested = 0, g_12unmapped = 0, g_12overBudget = 0, g_12cameras = 0, g_12totalCameras = 0;   // under g_probeLock
 
@@ -175,8 +195,16 @@ void report12(double now) {               // g_probeLock held
     logLine("  d3d12: views ignored: measured from the cockpit=%llu, not the cockpit's shape or field of view=%llu, leftovers of earlier frames=%llu, carried by a stray buffer=%llu; not CPU memory by route:%s", static_cast<unsigned long long>(g_12atOrigin),
             static_cast<unsigned long long>(g_12otherView), static_cast<unsigned long long>(g_12leftover),
             static_cast<unsigned long long>(g_12minor), text);
+    if (g_12otherView >= 500) {
+        logLine("  d3d12: oth detail: fy-low=%llu fy-high=%llu aspect=%llu fy-range=[%.2f..%.2f] activeFy=%.2f expectFy=%.2f",
+                static_cast<unsigned long long>(g_12rejFyLow), static_cast<unsigned long long>(g_12rejFyHigh),
+                static_cast<unsigned long long>(g_12rejAspect), g_12rejFyMin < 900.0f ? g_12rejFyMin : 0.0f,
+                g_12rejFyMax, g_12activeFy, g_expectFy);
+    }
     std::memset(g_12unmappedBy, 0, sizeof(g_12unmappedBy));
     g_12tested = g_12unmapped = g_12overBudget = g_12cameras = g_12atOrigin = g_12otherView = g_12leftover = g_12minor = 0;
+    g_12rejFyLow = g_12rejFyHigh = g_12rejAspect = 0;
+    g_12rejFyMin = 999.0f; g_12rejFyMax = 0.0f;
 }
 
 // Leftover cameras. A renderer's upload memory is recycled over seconds, and an address may be noted for a list still being recorded,
@@ -215,7 +243,7 @@ bool leftover12(uint64_t key, double now) {
 }
 
 // A submission's distinct cameras, with how many of its constant buffers carry each.
-struct Cluster12 { uint64_t key; int count; uint32_t route; float rows[6][4]; };
+struct Cluster12 { uint64_t key; int count; uint32_t route; float fy; float rows[6][4]; };
 
 void drain12() {
     if (!TryEnterCriticalSection(&g_probeLock)) return;       // another queue's submission is at it; it or the next one takes ours
@@ -230,21 +258,27 @@ void drain12() {
     // Unknown routes get a share of the budget even once the camera is found, at a different place each time, so a changed route is found.
     bool any = false;
     for (const Route12& r : g_12routes) any |= r.cameras && now - r.at < 5.0;
-    int goodBudget = 1024, otherBudget = any ? 256 : 512, descriptorBudget = 256;   // (descriptors are already chosen by size)
+    int goodBudget = 2048, otherBudget = any ? 512 : 1024, descriptorBudget = 512;   // (descriptors are already chosen by size)
     const uint32_t count = head - g_12tail;
     static uint32_t phase = 0;
     phase += 7919;
     alignas(16) static uint8_t scene[fv::kClipEndBytes];      // only its last 96 bytes, the camera's rows, are filled and read
     Cluster12 clusters[48];
     int nClusters = 0;
-    for (int pass = 0; pass < 2; ++pass) {
+    // Pass 0: recent camera VA ranges on good routes; Pass 1: remaining good routes; Pass 2: unknown routes.
+    for (int pass = 0; pass < 3; ++pass) {
         for (uint32_t k = 0; k < count; ++k) {
-            const uint32_t at = pass == 0 ? g_12tail + k : g_12tail + (k + phase) % count;
+            const uint32_t at = pass < 2 ? g_12tail + k : g_12tail + (k + phase) % count;
             const uint64_t e = g_12ring[at % kRing12].load(std::memory_order_acquire);
             const uint64_t va = e & 0xFFFFFFFFFFFFull;
             const uint32_t route = static_cast<uint32_t>(e >> 48);
-            if (!va || goodRoute12(route, now) != (pass == 0)) continue;
-            int& budget = pass == 0 ? goodBudget : route == kRouteDescriptor ? descriptorBudget : otherBudget;
+            if (!va) continue;
+            const bool good = goodRoute12(route, now);
+            const bool hot = good && isRecentCamVa12(va);
+            if (pass == 0 && !hot) continue;
+            if (pass == 1 && (!good || hot)) continue;
+            if (pass == 2 && good) continue;
+            int& budget = pass < 2 ? goodBudget : route == kRouteDescriptor ? descriptorBudget : otherBudget;
             if (budget <= 0) { ++g_12overBudget; continue; }
             const uint32_t h = static_cast<uint32_t>((va >> 8) * 2654435761u >> 16) & 2047u;
             if (testedAt[h] == stamp && tested[h] == va) continue;
@@ -273,24 +307,41 @@ void drain12() {
                 const double fov = readEliteFov();
                 if (fov > 10.0) g_expectFy = fv::fyFromFovDeg(fov);
             }
-            // The game narrows and widens its view a little with speed and when a panel is looked at (live: 1.48 to 1.77 for a setting of
-            // 1.51), so the setting is a range, not a value.
-            const bool plausible = g_expectFy > 0.0f ? c.fy > 0.75f * g_expectFy && c.fy < 1.35f * g_expectFy : c.fy > 0.4f && c.fy < 4.0f;
-            if (plausible) expectedAt = now;
-            else { ++g_12otherView; continue; }
+            // Adaptive cockpit fy tracking: start from Elite's FOV setting, follow live fy smoothly (boost/panel/render-scale shifts),
+            // and fall back to a wide physical band if no camera passed for > 1.0 s so FOV changes never starve the stream.
+            if (g_12activeFy <= 0.0f && g_expectFy > 0.0f) g_12activeFy = g_expectFy;
+            const bool starved = g_12activeFyAt > 0.0 && (now - g_12activeFyAt > 1.0);
+            const float refFy = g_12activeFy > 0.0f ? g_12activeFy : g_expectFy;
+            const float loFy = (!starved && refFy > 0.0f) ? 0.60f * refFy : 0.4f;
+            const float hiFy = (!starved && refFy > 0.0f) ? 1.60f * refFy : 4.0f;
+            const bool plausible = c.fy > loFy && c.fy < hiFy;
+            if (plausible) {
+                expectedAt = now;
+            } else {
+                ++g_12otherView;
+                if (c.fy <= loFy) ++g_12rejFyLow; else ++g_12rejFyHigh;
+                if (c.fy < g_12rejFyMin) g_12rejFyMin = c.fy;
+                if (c.fy > g_12rejFyMax) g_12rejFyMax = c.fy;
+                continue;
+            }
             // Only the window's own shape: the square reflection views carry the same rows and may come by another route.
             refreshAspect(now);
-            if (!(g_wantAspect > 0 && std::fabs(c.aspect() / g_wantAspect - 1.0f) < 0.03f)) { ++g_12otherView; continue; }
+            if (!(g_wantAspect > 0 && std::fabs(c.aspect() / g_wantAspect - 1.0f) < 0.03f)) { ++g_12otherView; ++g_12rejAspect; continue; }
+            g_12activeFy = g_12activeFy > 0.0f ? (g_12activeFy + 0.1f * (c.fy - g_12activeFy)) : c.fy;
+            g_12activeFyAt = now;
             ++g_12totalCameras;
             creditRoute12(route, now);
+            recordRecentCamVa12(va);
             const uint64_t key = cameraKey12(c);
             Cluster12* cl = nullptr;
             for (int i = 0; i < nClusters && !cl; ++i) if (clusters[i].key == key) cl = &clusters[i];
             if (!cl && nClusters < 48) {
                 cl = &clusters[nClusters++];
-                cl->key = key; cl->count = 0; cl->route = route;
+                cl->key = key; cl->count = 0; cl->route = route; cl->fy = c.fy;
                 std::memcpy(cl->rows, rows, sizeof(rows));
             }
+            // The same camera with another scale (a narrower pass of it): the widest is the world's.
+            else if (cl && c.fy < cl->fy) { cl->fy = c.fy; std::memcpy(cl->rows, rows, sizeof(rows)); }
             if (cl) ++cl->count;
         }
         if (!count) break;
@@ -301,6 +352,7 @@ void drain12() {
     typical *= std::exp(-(now - typicalAt) / 0.25);
     typicalAt = now;
     std::sort(clusters, clusters + nClusters, [](const Cluster12& x, const Cluster12& y) { return x.count > y.count; });
+    int fed = 0;
     for (int i = 0; i < nClusters; ++i) {
         const Cluster12& cl = clusters[i];
         if (leftover12(cl.key, now)) { ++g_12leftover; continue; }
@@ -309,7 +361,9 @@ void drain12() {
         // One identity for all of them: the renderer hands out a new address for every write, where D3D11 had one buffer rewritten.
         std::memcpy(scene + fv::kClipFirstRow * 16, cl.rows, sizeof(cl.rows));
         noteSceneRows(&g_12ring, scene, sizeof(scene));
+        ++fed;
     }
+    if (fed == 0) noteRejected(now);
     g_12tail = head;
     report(now);
     report12(now);
@@ -473,6 +527,8 @@ DWORD WINAPI start12(LPVOID) {
     HMODULE pinned = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&start12), &pinned);
     ensureInit();
+    // Passes of one frame come within it; a view narrowing because a panel is looked at must not be refused for 2 s (live 2026-12-27).
+    g_widestKeep = 0.1;
     wchar_t sys[MAX_PATH];
     GetSystemDirectoryW(sys, MAX_PATH);
     HMODULE m = LoadLibraryW((std::wstring(sys) + L"\\d3d12.dll").c_str());

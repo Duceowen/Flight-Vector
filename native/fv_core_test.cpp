@@ -796,6 +796,45 @@ void gateTests() {
     }
     check(stolen == 0 && std::fabs(moving.last[2] - 6.4f * 7.0f) < 0.1f, "the moving eye is still the one we follow");
 
+    // The world's origin moves to the ship at 400 m/s: the same flight, taken on the third new eye though each comes six times a frame.
+    fv::EyeTrack sail;
+    fv::Velocity path;
+    fv::TravelViews views;
+    const float speed[3] = {0.0f, 0.0f, 400.0f};
+    int shiftedAt = -1, viewsLost = 0;
+    float worstV = 0;
+    for (int f = 0; f < 60; ++f) for (int k = 0; k < 6; ++k) {
+        const double now = 1.0 + f / 120.0 + k / 720.0;
+        const float eye[3] = {f < 30 ? 4000.0f : 10.0f, 0.0f, 400.0f * f / 120.0f + (f < 30 ? 3000.0f : -90.0f)};
+        if (sail.have && fv::distance(eye, sail.last) == 0.0f) continue;   // a frame's repeats, skipped by the publisher too
+        const fv::EyeTrack::Result r = sail.propose(eye, now, f > 5 ? speed : nullptr);
+        check(r != fv::EyeTrack::Reanchor, "an origin shift is not another camera");
+        if (r == fv::EyeTrack::Reject) continue;
+        if (r == fv::EyeTrack::Shift) { shiftedAt = f; path.shift(sail.shiftBy); views.shift(sail.shiftBy); }
+        sail.commit();
+        if (!views.keep(eye, now)) ++viewsLost;
+        path.add(eye, now);
+        float v[3];
+        if (f > 5 && fv::readVelocity(path, v)) worstV = std::max(worstV, fv::distance(v, speed));
+        else if (f > 5) worstV = 1e9f;
+    }
+    check(shiftedAt == 32 && sail.shifts == 1, "an origin shift is recognised on the third new eye");
+    check(worstV < 15.0f, "the velocity goes on through an origin shift");
+    check(viewsLost == 0, "the ship's view keeps its travel through an origin shift");
+
+    // A late frame at speed: 60 ms at 400 m/s is 24 m. And a parked view close by is still never the ship's.
+    fv::TravelViews late;
+    double at = 1.0;
+    int refused = 0, parkedKept = 0;
+    for (int f = 0; f < 200; ++f) {
+        at += f % 40 == 39 ? 0.06 : 1.0 / 120;
+        const float eye[3] = {0.0f, 0.0f, static_cast<float>(400.0 * at)}, parkedEye[3] = {30.0f, 0.0f, 500.0f};
+        if (!late.keep(eye, at)) ++refused;
+        if (f > 5 && late.keep(parkedEye, at + 0.001)) ++parkedKept;
+    }
+    check(refused == 0, "a late frame does not make the ship's camera another view");
+    check(parkedKept == 0, "a parked view beside the ship's is refused");
+
     fv::OrientLock turning;
     const float ahead[3] = {0, 0, 1}, up[3] = {0, 1, 0};
     check(turning.accept(ahead, up, 0.0), "the first orientation is the lock");
@@ -812,6 +851,101 @@ void gateTests() {
     const float backAhead[3] = {0, 0, 1};
     check(!orient.accept(backAhead, up, 0.064) && !orient.accept(backAhead, up, 0.080) && !orient.accept(backAhead, up, 0.096),
           "flipping straight back is refused until the view has actually settled");
+
+    // 500 deg/s continuous turn is accepted without triggering the switch lockout.
+    fv::OrientLock fastTurn;
+    check(fastTurn.accept(ahead, up, 0.0), "fast turn starts ahead");
+    for (int i = 1; i <= 20; ++i) {
+        const float a = (500.0f * static_cast<float>(i) * 0.016f) * 0.0174533f;
+        const float f[3] = {std::sin(a), 0.0f, std::cos(a)};
+        check(fastTurn.accept(f, up, i * 0.016), "500 deg/s continuous turn is accepted");
+    }
+    // Smooth continuation across a hitch skips the 0.3 s switch lockout.
+    fv::OrientLock cont;
+    const float f0[3] = {0.0f, 0.0f, 1.0f};
+    const float a1 = 10.0f * 0.0174533f;
+    const float f1[3] = {std::sin(a1), 0.0f, std::cos(a1)};
+    check(cont.accept(f0, up, 0.0), "cont starts");
+    check(cont.accept(f1, up, 0.05), "cont moves at 200 deg/s");
+    const float a2 = 40.0f * 0.0174533f;  // 0.15 s later at same 200 deg/s -> +30 deg
+    const float f2[3] = {std::sin(a2), 0.0f, std::cos(a2)};
+    check(cont.accept(f2, up, 0.20), "smooth angular continuation across a brief hitch is accepted");
+}
+
+void spinDropoutTests() {
+    // Ship flying at 20 m/s along +Z while spinning at 150 deg/s about Y with a 10 m cockpit offset along +Z.
+    fv::CenterFit cf;
+    fv::Velocity velCorrected, velRaw;
+    const double dt = 1.0 / 60.0;
+    const float rBody[3] = {0.0f, 0.0f, 10.0f};
+    float minCorrectedSpeed = 1e9f, minRawShortSpeed = 1e9f;
+    for (int i = 0; i < 360; ++i) {
+        const double t = i * dt;
+        const float angDeg = static_cast<float>(150.0 * t);
+        float q[4];
+        axisAngle(0, 1, 0, angDeg, q);
+        uint32_t qb[2];
+        packQuat(q, qb);
+        float qu[4], rWorld[3];
+        fv::unpackQuat(qb, qu);
+        fv::turn(qu, rBody, rWorld);
+        const float eye[3] = {rWorld[0], rWorld[1], static_cast<float>(20.0 * t) + rWorld[2]};
+        cf.add(t, eye, qb);
+        if (i % 20 == 19) cf.fit();
+        float cpos[3];
+        cf.center(eye, qb, cpos);
+        velCorrected.add(cpos, t);
+        velRaw.add(eye, t);
+        if (i >= 180) {
+            float v[3];
+            if (fv::readVelocity(velCorrected, v, 150.0f)) {
+                minCorrectedSpeed = std::min(minCorrectedSpeed, speedOf(v));
+            }
+            if (fv::readVelocity(velRaw, v, 150.0f)) {
+                minRawShortSpeed = std::min(minRawShortSpeed, speedOf(v));
+            }
+        }
+    }
+    check(cf.trustworthy() && cf.locked, "CenterFit converges and locks on a 10 m cockpit offset at 150 deg/s");
+    check(std::fabs(cf.r[2] - 10.0) < 0.6 && std::fabs(cf.r[0]) < 0.6, "CenterFit recovers the 10 m cockpit offset");
+    check(minCorrectedSpeed > 17.0f && minCorrectedSpeed < 23.0f, "corrected spin speed stays ~20 m/s instead of collapsing");
+    check(minRawShortSpeed > 5.0f, "short window under 150 deg/s spin stays near physical |v - w*r| floor (~6.2 m/s)");
+
+    // CenterFit rejects |r| > 15 m and high linear acceleration (> 60 m/s^2), falling back to raw eye when untrustworthy.
+    fv::CenterFit badR;
+    const float hugeR[3] = {0.0f, 0.0f, 22.0f};
+    for (int i = 0; i < 40; ++i) {
+        const double t = i * dt;
+        float q[4]; axisAngle(0, 1, 0, static_cast<float>(90.0 * t), q);
+        uint32_t qb[2]; packQuat(q, qb);
+        float qu[4], rw[3]; fv::unpackQuat(qb, qu); fv::turn(qu, hugeR, rw);
+        badR.add(t, rw, qb);
+    }
+    check(!badR.fit() && badR.rejectedR > 0 && !badR.trustworthy(), "CenterFit rejects offsets beyond 15 m");
+    const float sampleEye[3] = {1.0f, 2.0f, 3.0f};
+    float outEye[3]; uint32_t idQ[2]; float qId[4] = {0, 0, 0, 1}; packQuat(qId, idQ);
+    badR.center(sampleEye, idQ, outEye);
+    check(outEye[0] == 1.0f && outEye[1] == 2.0f && outEye[2] == 3.0f, "untrustworthy CenterFit falls back to raw eye");
+
+    fv::CenterFit highAccel;
+    for (int i = 0; i < 40; ++i) {
+        const double t = i * dt;
+        float q[4]; axisAngle(0, 1, 0, static_cast<float>(90.0 * t), q);
+        uint32_t qb[2]; packQuat(q, qb);
+        float qu[4], rw[3]; fv::unpackQuat(qb, qu); fv::turn(qu, rBody, rw);
+        const float eye[3] = {rw[0], rw[1], static_cast<float>(0.5 * 120.0 * t * t) + rw[2]};
+        highAccel.add(t, eye, qb);
+    }
+    check(!highAccel.fit() && highAccel.rejectedAccel > 0, "CenterFit rejects fits under high linear acceleration");
+
+    // VelocityHold lowered floor: 20 m/s is protected from a sudden collapse to 0 when the eye is still moving.
+    fv::VelocityHold hold20;
+    float out[3];
+    const float v20[3] = {0.0f, 0.0f, 20.0f};
+    const float v0[3] = {0.0f, 0.0f, 0.0f};
+    hold20.apply(v20, true, 1.0, out, 20.0f);
+    hold20.apply(v0, true, 1.05, out, 20.0f);
+    check(speedOf(out) > 15.0f, "VelocityHold protects 20 m/s motion from a sudden 0-speed glitch");
 }
 }  // namespace
 
@@ -826,6 +960,7 @@ int main() {
     velocityTests();
     dropoutTests();
     gateTests();
+    spinDropoutTests();
     shipPickTests();
     frameTests();
     directionFilterTests();
