@@ -23,7 +23,7 @@ from telemetry import (
 import arrow_scene
 from accel_color import AccelColor
 from cockpit_lock import CockpitLock
-from flight_state import dip_hides
+from flight_state import dip_hides, is_below_deadzone
 from modern_overlay import MAX_SMOOTHING_TAU, Smoother
 
 try:  # the native window needs GDI+; if it cannot load, the plugin still runs (Modern Overlay or nothing)
