@@ -519,9 +519,8 @@ class Overlay:
                 return
         prefs = self.prefs
         win.show_marker(x + w * at[0], y + h * at[1], max(4, int(prefs.get("size", 14))), max(1, int(prefs.get("thickness", 2))),
-                        # The colour the player chose, always: the acceleration tint passes through dark shades, which on these thin
-                        # lines looked like the markers dimming and brightening. The arrow keeps the tint.
-                        retro, str(prefs.get("color", "#FF7100")), float(prefs.get("opacity", 0.6)),
+                        # The player's colour, easing to the slowing-down colour while braking. Colour only; opacity is unchanged.
+                        retro, self._marker_color(), float(prefs.get("opacity", 0.6)),
                         str(prefs.get("marker_style", "hud")))
 
     def _arrow_inputs(self, frame):
@@ -564,6 +563,46 @@ class Overlay:
         # A refused frame keeps the last good shift rather than snapping the arrow back to its rest spot.
         du, dv = getattr(self, "_last_shift", (0.0, 0.0))
         return view, (ax + du, ay + dv)
+
+    def _marker_color(self) -> str:
+        """The prograde and retrograde markers' colour: the player's colour while holding speed or speeding up, easing to the
+        slowing-down colour while braking. Only the colour changes. Hysteresis (on at -4 m/s^2, off above -2 m/s^2) and a
+        0.3 s blend either way keep it from flickering at the threshold."""
+        from accel_color import parse_hex, to_hex
+        prefs = self.prefs
+        base = str(prefs.get("color", "#FF7100"))
+        now = time.monotonic()
+        st = getattr(self, "_marker_tint", None)
+        if st is None or now - st["at"] > 1.0:
+            st = self._marker_tint = {"at": now, "t": 0.0, "braking": False}
+        dt = max(0.0, now - st["at"])
+        st["at"] = now
+        if not prefs.get("accel_colors", True):
+            st["braking"] = False
+            st["t"] = 0.0
+            return base
+        accel_obj = getattr(self, "_accel", None)
+        a = float(getattr(accel_obj, "accel", 0.0) or 0.0)
+        if st["braking"]:
+            if a > -2.0:
+                st["braking"] = False
+        elif a <= -4.0:
+            st["braking"] = True
+        step = dt / 0.3
+        st["t"] = min(1.0, st["t"] + step) if st["braking"] else max(0.0, st["t"] - step)
+        t = st["t"]
+        if t <= 0.0:
+            return base
+        k = t * t * (3.0 - 2.0 * t)
+        b = parse_hex(base)
+        d = parse_hex(str(prefs.get("accel_color_down", "#FF3030")), (255.0, 48.0, 48.0))
+        rgb = [b[i] + (d[i] - b[i]) * k for i in range(3)]
+        # Blending green to red directly dips in brightness; keep the brightest channel at the endpoints' level.
+        peak = max(rgb)
+        want = max(b) + (max(d) - max(b)) * k
+        if 0.0 < peak < want:
+            rgb = [c * want / peak for c in rgb]
+        return to_hex(tuple(rgb))
 
     def _arrow_color(self, frame) -> str:
         """The arrow's colour: the base colour, easing to green while speeding up and red while slowing down (accel_color.py).
