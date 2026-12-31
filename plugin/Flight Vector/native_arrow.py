@@ -15,6 +15,7 @@ from ctypes import wintypes
 from typing import Callable, Optional, Sequence, Tuple
 
 import arrow_scene
+import hud_style
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
@@ -43,6 +44,7 @@ SMOOTHING_ANTIALIAS = 4
 UNIT_PIXEL = 2
 LINE_CAP_ROUND = 2
 LINE_JOIN_ROUND = 2
+KEYLINE = (12, 6, 0)          # the dark outline drawn under the HUD lines, so they read over bright backgrounds
 FILL_MODE_ALTERNATE = 0
 
 LRESULT = ctypes.c_ssize_t
@@ -147,6 +149,9 @@ _sig(gdiplus.GdipFillPolygon, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.POIN
 _sig(gdiplus.GdipFlush, _GP, ctypes.c_void_p, ctypes.c_int)
 _sig(gdiplus.GdipDrawEllipse, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float)
 _sig(gdiplus.GdipDrawLine, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float)
+_sig(gdiplus.GdipDrawArc, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+     ctypes.c_float, ctypes.c_float)
+_sig(gdiplus.GdipFillEllipse, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float)
 _sig(gdiplus.GdipDeleteGraphics, _GP, ctypes.c_void_p)
 _sig(gdiplus.GdipDisposeImage, _GP, ctypes.c_void_p)
 
@@ -283,6 +288,9 @@ class NativeArrowWindow:
 
     # -- drawing ---------------------------------------------------------------------------------------------------
     def _draw(self, scene: arrow_scene.ArrowScene, length: float, color: str, opacity: float) -> None:
+        if getattr(scene, "hud", False):
+            self._draw_chevron(scene, length, color)
+            return
         g = self._graphics
         r, gr, b = _rgb(color)
         a = 255.0   # drawn opaque; the window's constant alpha applies the opacity, so overlapping faces never stack their alpha
@@ -323,6 +331,41 @@ class NativeArrowWindow:
         gdiplus.GdipDeletePen(seam)
         gdiplus.GdipDeleteBrush(brush)
         gdiplus.GdipDeletePen(edge)
+        gdiplus.GdipFlush(g, 1)
+
+
+    def _draw_chevron(self, scene: arrow_scene.ArrowScene, length: float, color: str) -> None:
+        """The Elite HUD chevron: a dark keyline, a light fill in the arrow's colour, the outline, and the inner echo line."""
+        g = self._graphics
+        r, gr, b = _rgb(color)
+        gdiplus.GdipGraphicsClear(g, 0)
+        w = hud_style.hud_arrow_width(length)
+        outline = _points(scene.outline)
+        key = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(*KEYLINE, 230.0), w + 2.2, UNIT_PIXEL, ctypes.byref(key))
+        gdiplus.GdipSetPenLineJoin(key, LINE_JOIN_ROUND)
+        gdiplus.GdipDrawLines(g, key, outline, len(scene.outline))
+        gdiplus.GdipDeletePen(key)
+        brush = ctypes.c_void_p()
+        gdiplus.GdipCreateSolidFill(_argb(r, gr, b, 75.0), ctypes.byref(brush))
+        gdiplus.GdipFillPolygon(g, brush, outline, len(scene.outline), FILL_MODE_ALTERNATE)
+        gdiplus.GdipDeleteBrush(brush)
+        pen = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(r, gr, b, 255.0), w, UNIT_PIXEL, ctypes.byref(pen))
+        gdiplus.GdipSetPenLineJoin(pen, LINE_JOIN_ROUND)
+        gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
+        gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
+        gdiplus.GdipDrawLines(g, pen, outline, len(scene.outline))
+        gdiplus.GdipDeletePen(pen)
+        if len(scene.echo) >= 2:
+            thin = ctypes.c_void_p()
+            gdiplus.GdipCreatePen1(_argb(r, gr, b, 200.0), max(1.0, w * 0.6), UNIT_PIXEL, ctypes.byref(thin))
+            gdiplus.GdipSetPenStartCap(thin, LINE_CAP_ROUND)
+            gdiplus.GdipSetPenEndCap(thin, LINE_CAP_ROUND)
+            gdiplus.GdipSetPenLineJoin(thin, LINE_JOIN_ROUND)
+            echo = _points(scene.echo)
+            gdiplus.GdipDrawLines(g, thin, echo, len(scene.echo))
+            gdiplus.GdipDeletePen(thin)
         gdiplus.GdipFlush(g, 1)
 
     def show(self, direction: Sequence[float], centre_x: int, centre_y: int, length_px: int, view: arrow_scene.View,
@@ -376,20 +419,35 @@ class NativeMarkerWindow(NativeArrowWindow):
     CLASS_NAME = "FlightVectorMarkerWindow"
 
     def show_marker(self, centre_x: float, centre_y: float, radius: int, thickness: int, retro: bool, color: str,
-                    opacity: float) -> bool:
+                    opacity: float, style: str = "hud") -> bool:
         if not self._ensure_window():
             return False
-        size = (int(2 * (radius + 14 + thickness)) + 2) | 1
+        hud = style != "classic"
+        if hud:
+            reach = hud_style.marker_extent(radius, retro) + hud_style.hud_line_width(radius, thickness) + 4
+        else:
+            reach = radius + 14 + thickness
+        size = (int(2 * reach) + 2) | 1
         if not self._ensure_canvas(size):
             return False
         g = self._graphics
         r, gr, b = _rgb(color)
         gdiplus.GdipGraphicsClear(g, 0)
+        c = size / 2.0
+        if hud:
+            self._draw_hud_marker(g, c, float(radius), float(thickness), retro, (r, gr, b))
+        else:
+            self._draw_classic_marker(g, c, radius, thickness, retro, (r, gr, b))
+        gdiplus.GdipFlush(g, 1)
+        return self._present(size, centre_x, centre_y, opacity)
+
+    @staticmethod
+    def _draw_classic_marker(g, c: float, radius: int, thickness: int, retro: bool, rgb) -> None:
+        """The original marker: a circle, three ticks at the top, lower left and lower right for prograde, an X for retrograde."""
         pen = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(_argb(r, gr, b, 255.0), float(max(1, thickness)), UNIT_PIXEL, ctypes.byref(pen))
+        gdiplus.GdipCreatePen1(_argb(rgb[0], rgb[1], rgb[2], 255.0), float(max(1, thickness)), UNIT_PIXEL, ctypes.byref(pen))
         gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
         gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
-        c = size / 2.0
         gdiplus.GdipDrawEllipse(g, pen, c - radius, c - radius, 2.0 * radius, 2.0 * radius)
         if retro:   # a cross inside: where the ship came from
             d = radius * 0.7071
@@ -403,5 +461,39 @@ class NativeMarkerWindow(NativeArrowWindow):
                 x1, y1 = c + (radius + 11) * math.cos(a), c - (radius + 11) * math.sin(a)
                 gdiplus.GdipDrawLine(g, pen, x0, y0, x1, y1)
         gdiplus.GdipDeletePen(pen)
-        gdiplus.GdipFlush(g, 1)
-        return self._present(size, centre_x, centre_y, opacity)
+
+    @staticmethod
+    def _draw_hud_marker(g, c: float, radius: float, thickness: float, retro: bool, rgb) -> None:
+        """The Elite HUD marker (hud_style.marker_geometry): dark keyline underneath, then the lines in the player's colour."""
+        w = hud_style.hud_line_width(radius, thickness)
+        geo = hud_style.marker_geometry(c, c, radius, retro, w)
+
+        def stroke(pen) -> None:
+            if geo["circle"]:
+                gdiplus.GdipDrawEllipse(g, pen, c - radius, c - radius, 2.0 * radius, 2.0 * radius)
+            for a0, a1 in geo["arcs"]:
+                # GDI+ angles run clockwise from the right; the geometry's run counter-clockwise (y up).
+                gdiplus.GdipDrawArc(g, pen, c - radius, c - radius, 2.0 * radius, 2.0 * radius, -a1, a1 - a0)
+            for (x0, y0), (x1, y1) in geo["lines"]:
+                gdiplus.GdipDrawLine(g, pen, x0, y0, x1, y1)
+
+        key = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(*KEYLINE, 230.0), w + 2.0, UNIT_PIXEL, ctypes.byref(key))
+        gdiplus.GdipSetPenStartCap(key, LINE_CAP_ROUND)
+        gdiplus.GdipSetPenEndCap(key, LINE_CAP_ROUND)
+        stroke(key)
+        gdiplus.GdipDeletePen(key)
+        pen = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(rgb[0], rgb[1], rgb[2], 255.0), w, UNIT_PIXEL, ctypes.byref(pen))
+        gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
+        gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
+        stroke(pen)
+        gdiplus.GdipDeletePen(pen)
+        if geo["dot"] > 0:
+            d = geo["dot"]
+            brush = ctypes.c_void_p()
+            gdiplus.GdipCreateSolidFill(_argb(*KEYLINE, 230.0), ctypes.byref(brush))
+            gdiplus.GdipFillEllipse(g, brush, c - d - 1.0, c - d - 1.0, 2.0 * d + 2.0, 2.0 * d + 2.0)
+            gdiplus.GdipSetSolidFillColor(brush, _argb(rgb[0], rgb[1], rgb[2], 255.0))
+            gdiplus.GdipFillEllipse(g, brush, c - d, c - d, 2.0 * d, 2.0 * d)
+            gdiplus.GdipDeleteBrush(brush)

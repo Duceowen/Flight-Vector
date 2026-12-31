@@ -31,6 +31,7 @@ class View:
     # "solid": a shaft and a four-sided pyramid head.
     # "tube": a round shaft (a cylinder) with a round cone for the head, smooth-shaded (asked for 2026-12-05: the flat one read
     # as flat).
+    # "chevron": the Elite HUD chevron, outlined and lightly filled (chosen 2026-12-31).
     style: str = "tube"
 
 
@@ -51,6 +52,8 @@ class ArrowScene:
     tip: Pt = (0.0, 0.0)
     edges: List[List[Pt]] = field(default_factory=list)  # every edge as polylines, for line-only renderers
     outline: List[Pt] = field(default_factory=list)      # the flat style's outline, closed (first point repeated)
+    echo: List[Pt] = field(default_factory=list)         # the chevron style's inner echo line
+    hud: bool = False                                    # the chevron style: outlined and lightly filled, not shaded faces
 
 
 def _unit(a: Vec3) -> Vec3:
@@ -96,6 +99,8 @@ def build(direction: Sequence[float], cx: float, cy: float, length: float, view:
 
     if view.style == "flat":
         return _build_flat(at, pr, view, c)
+    if view.style == "chevron":
+        return _build_chevron(at, pr)
     if view.style == "tube":
         return _build_tube(at, pr, view, a, b, c)
 
@@ -177,6 +182,21 @@ def rounded_outline() -> List[Pt]:
 
 
 _OUTLINE = rounded_outline()
+
+
+def _build_chevron(at, pr) -> ArrowScene:
+    """The Elite HUD chevron: a swept arrow with a notched tail, lying level with the ship (its width along the ship's
+    horizontal, as the flat style), plus an inner echo line. Only the outline, the echo and the tip are needed: the
+    renderers outline and lightly fill it in the arrow's colour."""
+    try:
+        from hud_style import CHEVRON_OUTLINE, CHEVRON_ECHO
+    except ImportError:  # pragma: no cover - package import
+        from .hud_style import CHEVRON_OUTLINE, CHEVRON_ECHO  # type: ignore
+    outline = [pr(at(u, v))[0] for u, v in CHEVRON_OUTLINE]
+    outline.append(outline[0])
+    echo = [pr(at(u, v))[0] for u, v in CHEVRON_ECHO]
+    return ArrowScene(shaft=[], shaft_width=1.0, faces=[], tip=pr(at(0.5))[0], edges=[outline, echo], outline=outline,
+                      echo=echo, hud=True)
 
 
 def _build_flat(at, pr, view: View, normal: Vec3) -> ArrowScene:
