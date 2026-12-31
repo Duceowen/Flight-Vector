@@ -220,7 +220,7 @@ class OptionsWindow:
                 placement.set(dict(PLACEMENT_CHOICES)["fixed"])
         r = self._slider(page, r, "Left / right (% of the game window)", "arrow_x", 0, 100, step=0.1, after=moved)
         r = self._slider(page, r, "Up / down (% of the game window)", "arrow_y", 0, 100, step=0.1, after=moved)
-        r, self._vars["arrow_style"] = self._choice(page, r, "Shape", SHAPE_CHOICES, str(p.get("arrow_style", "chevron")),
+        r, self._vars["arrow_style"] = self._choice(page, r, "Shape", SHAPE_CHOICES, str(p.get("arrow_style", "tube")),
                                                     lambda v: self._set("arrow_style", v))
         r = self._slider(page, r, "Size (px)", "arrow_size", 40, 400)
         r = self._slider(page, r, "View angle (deg, 0 = from behind)", "arrow_yaw", -180, 180)

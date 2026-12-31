@@ -533,9 +533,8 @@ def _build_tube(at, pr, view: View, a: Vec3, b: Vec3, c: Vec3) -> ArrowScene:
             continue
         projected = [pr(q) for q in poly]
         diffuse = max(0.0, _dot(normal, light))
-        spec = max(0.0, _dot(normal, half)) ** 24
         faces.append(Face([p_[0] for p_ in projected], sum(p_[2] for p_ in projected) / len(projected),
-                          min(1.0, 0.28 + 0.72 * diffuse), edge=False, gloss=min(0.6, 0.6 * spec)))
+                          min(1.0, 0.72 + 0.28 * diffuse), edge=False, gloss=0.0))
     faces.sort(key=lambda f: -f.depth)
 
     # A silhouette for line-only renderers: the shaft's sides, the head's rim and tip, offset across the arrow as the viewer sees it.
@@ -546,8 +545,8 @@ def _build_tube(at, pr, view: View, a: Vec3, b: Vec3, c: Vec3) -> ArrowScene:
 
     def edge_pt(s_: float, r: float):
         return pr(tuple(s_ * a[k] + r * w[k] for k in range(3)))[0]
-    outline = [edge_pt(-0.5, TUBE_RADIUS), edge_pt(CONE_START, TUBE_RADIUS), edge_pt(CONE_START, CONE_RADIUS), pr(tip3)[0],
-               edge_pt(CONE_START, -CONE_RADIUS), edge_pt(CONE_START, -TUBE_RADIUS), edge_pt(-0.5, -TUBE_RADIUS)]
+    hull = _hull([pr(q)[0] for poly, _normal in polys for q in poly])
+    outline = hull + [hull[0]] if hull else []
     outline.append(outline[0])
     return ArrowScene(shaft=[], shaft_width=1.0, faces=faces, tip=pr(tip3)[0], edges=[outline], outline=outline)
 

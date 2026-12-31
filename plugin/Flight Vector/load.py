@@ -48,7 +48,7 @@ DEFAULTS = {
     "arrow_size": 190,
     "arrow_yaw": -10.0,
     "arrow_tilt": 25.0,
-    "arrow_style": "chevron",   # "chevron": the Elite HUD chevron; "tube": a round shaft and cone; "flat": the flat arrow
+    "arrow_style": "tube",      # "tube": a round shaft and cone (default again 2026-12-31); "chevron": the Elite HUD chevron; "flat": the flat arrow
     # "hud": the Elite HUD markers (broken-ring prograde, ring with an X and diagonal ticks for retrograde);
     # "classic": the earlier circle with three ticks / circle with an X.
     "marker_style": "hud",
@@ -64,7 +64,7 @@ DEFAULTS = {
     "accel_color_down": "#FF3030",
     # 0 = raw, 1 = heaviest (0.5 s time constant).
     "smoothing": 0.6,
-    "prefs_version": 7,
+    "prefs_version": 8,
     "options_geometry": [],   # the Options window's [width, height, x, y]
 }
 
@@ -77,6 +77,7 @@ _RESET_IN = {
     5: ("opacity", "arrow_size"),     # lighter, and nearer (larger)
     6: ("arrow_size", "arrow_y", "arrow_yaw"),   # back to the earlier size, up a little, turned a little left onto the hologram
     7: ("arrow_style",),   # the Elite HUD chevron becomes the default arrow; tube and flat stay available in the options
+    8: ("arrow_style",),   # back to the tube arrow as the default (the chevron stays selectable)
 }
 
 _reader: TelemetryReader | None = None

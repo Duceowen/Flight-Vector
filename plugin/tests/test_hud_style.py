@@ -124,14 +124,16 @@ class ModernOverlayHudTests(unittest.TestCase):
 
 
 class DefaultsTests(unittest.TestCase):
-    def test_hud_and_chevron_are_the_defaults(self):
+    def test_hud_and_tube_are_the_defaults(self):
         path = os.path.join(HERE, "..", "Flight Vector", "load.py")
         with open(path, encoding="utf-8") as f:
             src = f.read()
-        self.assertIn('"arrow_style": "chevron"', src)
+        self.assertIn('"arrow_style": "tube"', src)
         self.assertIn('"marker_style": "hud"', src)
         self.assertIn('VERSION = "0.2.0-next.4"', src)
         self.assertIn('7: ("arrow_style",)', src)
+        self.assertIn('8: ("arrow_style",)', src)
+        self.assertIn('"prefs_version": 8', src)
 
 
 if __name__ == "__main__":

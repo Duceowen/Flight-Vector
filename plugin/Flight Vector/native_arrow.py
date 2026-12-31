@@ -290,11 +290,12 @@ class NativeArrowWindow:
     # -- drawing ---------------------------------------------------------------------------------------------------
     def _draw(self, scene: arrow_scene.ArrowScene, length: float, color: str, opacity: float) -> None:
         if getattr(scene, "hud", False):
-            self._draw_chevron(scene, length, color)
+            self._draw_chevron(scene, length, color, opacity)
             return
         g = self._graphics
         r, gr, b = _rgb(color)
-        a = 255.0   # drawn opaque; the window's constant alpha applies the opacity, so overlapping faces never stack their alpha
+        # Body alpha: the slider, lifted so a low setting still shows the body; it sits on the opaque dark backing.
+        a = 255.0 * (0.45 + 0.55 * max(0.0, min(1.0, float(opacity))))
         gdiplus.GdipGraphicsClear(g, 0)
         # The shaft, thicker when nearer the viewer.
         if len(scene.shaft) >= 2:
@@ -305,6 +306,19 @@ class NativeArrowWindow:
             shaft = _points(scene.shaft)
             gdiplus.GdipDrawLines(g, pen, shaft, len(scene.shaft))
             gdiplus.GdipDeletePen(pen)
+        # Dark backing: the silhouette filled dark and outlined a little wider, fully opaque, so the translucent body sits on
+        # dark rather than on the game scene.
+        if len(scene.outline) >= 3:
+            hull = _points(scene.outline)
+            darkfill = ctypes.c_void_p()
+            gdiplus.GdipCreateSolidFill(_argb(*KEYLINE, 255.0), ctypes.byref(darkfill))
+            gdiplus.GdipFillPolygon(g, darkfill, hull, len(scene.outline), FILL_MODE_ALTERNATE)
+            gdiplus.GdipDeleteBrush(darkfill)
+            darkpen = ctypes.c_void_p()
+            gdiplus.GdipCreatePen1(_argb(*KEYLINE, 255.0), 4.0, UNIT_PIXEL, ctypes.byref(darkpen))
+            gdiplus.GdipSetPenLineJoin(darkpen, LINE_JOIN_ROUND)
+            gdiplus.GdipDrawLines(g, darkpen, hull, len(scene.outline))
+            gdiplus.GdipDeletePen(darkpen)
         # The faces far to near, each shaded by its light; only the top (or bottom) face gets the bright edge. One brush, recoloured.
         edge = ctypes.c_void_p()
         gdiplus.GdipCreatePen1(_argb(min(255, r + 40), min(255, gr + 40), min(255, b + 40), a), max(1.0, 0.01 * length),
@@ -327,15 +341,22 @@ class NativeArrowWindow:
             if face.edge:
                 gdiplus.GdipDrawPolygon(g, edge, pts, len(face.points))
             else:
-                gdiplus.GdipSetPenColor(seam, colour)
-                gdiplus.GdipDrawPolygon(g, seam, pts, len(face.points))
+                pass   # no seam strokes: they read as busy inner lines when the body is partly transparent
         gdiplus.GdipDeletePen(seam)
         gdiplus.GdipDeleteBrush(brush)
         gdiplus.GdipDeletePen(edge)
+        # Crisp outline in the full colour, fully opaque.
+        if len(scene.outline) >= 3:
+            rim = ctypes.c_void_p()
+            gdiplus.GdipCreatePen1(_argb(r, gr, b, 255.0), 2.0, UNIT_PIXEL, ctypes.byref(rim))
+            gdiplus.GdipSetPenLineJoin(rim, LINE_JOIN_ROUND)
+            hull = _points(scene.outline)
+            gdiplus.GdipDrawLines(g, rim, hull, len(scene.outline))
+            gdiplus.GdipDeletePen(rim)
         gdiplus.GdipFlush(g, 1)
 
 
-    def _draw_chevron(self, scene: arrow_scene.ArrowScene, length: float, color: str) -> None:
+    def _draw_chevron(self, scene: arrow_scene.ArrowScene, length: float, color: str, opacity: float = 1.0) -> None:
         """The Elite HUD chevron as a solid 3D dart: every face is first laid down dark and a little larger (a dark backing and
         halo that follows the real outline, notches included), then the faces are filled opaque in the arrow's colour, shaded
         with a high floor, and edged in the full colour. Every body pixel is fully opaque in the window; the only translucency
@@ -363,7 +384,7 @@ class NativeArrowWindow:
         gdiplus.GdipSetPenLineJoin(seam, LINE_JOIN_ROUND)
         for face in scene.faces:
             k = 0.55 + 0.45 * face.shade
-            colour = _argb(r * k, gr * k, b * k, 255.0)
+            colour = _argb(r * k, gr * k, b * k, 255.0 * (0.45 + 0.55 * max(0.0, min(1.0, float(opacity)))))
             gdiplus.GdipSetSolidFillColor(brush, colour)
             gdiplus.GdipSetPenColor(seam, colour)
             pts = _points(face.points)
@@ -407,7 +428,9 @@ class NativeArrowWindow:
         dst = POINT(int(math.floor(centre_x - half + 0.5)), int(math.floor(centre_y - half + 0.5)))
         sz = SIZE(size, size)
         src = POINT(0, 0)
-        blend = BLENDFUNCTION(AC_SRC_OVER, 0, max(13, min(255, int(round(255.0 * opacity)))), AC_SRC_ALPHA)
+        # Always 255: the opacity slider is applied to the body pixels only, while outlines and cores stay fully opaque,
+        # so a low opacity no longer lets the changing game scene dim and brighten the whole marker (2026-12-31).
+        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
         ok = user32.UpdateLayeredWindow(self._hwnd, screen, ctypes.byref(dst), ctypes.byref(sz), self._memdc,
                                         ctypes.byref(src), 0, ctypes.byref(blend), ULW_ALPHA)
         user32.ReleaseDC(None, screen)
@@ -454,17 +477,36 @@ class NativeMarkerWindow(NativeArrowWindow):
         gdiplus.GdipGraphicsClear(g, 0)
         c = size / 2.0
         if hud:
-            self._draw_hud_marker(g, c, float(radius), float(thickness), retro, (r, gr, b))
+            self._draw_hud_marker(g, c, float(radius), float(thickness), retro, (r, gr, b), opacity)
         else:
-            self._draw_classic_marker(g, c, radius, thickness, retro, (r, gr, b))
+            self._draw_classic_marker(g, c, radius, thickness, retro, (r, gr, b), opacity)
         gdiplus.GdipFlush(g, 1)
         return self._present(size, centre_x, centre_y, opacity)
 
     @staticmethod
-    def _draw_classic_marker(g, c: float, radius: int, thickness: int, retro: bool, rgb) -> None:
+    def _draw_classic_marker(g, c: float, radius: int, thickness: int, retro: bool, rgb, opacity: float = 1.0) -> None:
         """The original marker: a circle, three ticks at the top, lower left and lower right for prograde, an X for retrograde."""
+        body_a = 255.0 * max(0.05, min(1.0, float(opacity)))
+        width = float(max(1, thickness))
+        key = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(*KEYLINE, 255.0), width + 2.0, UNIT_PIXEL, ctypes.byref(key))
+        gdiplus.GdipSetPenStartCap(key, LINE_CAP_ROUND)
+        gdiplus.GdipSetPenEndCap(key, LINE_CAP_ROUND)
+        gdiplus.GdipDrawEllipse(g, key, c - radius, c - radius, 2.0 * radius, 2.0 * radius)
+        if retro:
+            d = radius * 0.7071
+            gdiplus.GdipDrawLine(g, key, c - d, c - d, c + d, c + d)
+            gdiplus.GdipDrawLine(g, key, c + d, c - d, c - d, c + d)
+        else:
+            import math
+            for angle in (90.0, 210.0, 330.0):
+                a_ = math.radians(angle)
+                x0, y0 = c + (radius + 3) * math.cos(a_), c - (radius + 3) * math.sin(a_)
+                x1, y1 = c + (radius + 11) * math.cos(a_), c - (radius + 11) * math.sin(a_)
+                gdiplus.GdipDrawLine(g, key, x0, y0, x1, y1)
+        gdiplus.GdipDeletePen(key)
         pen = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(_argb(rgb[0], rgb[1], rgb[2], 255.0), float(max(1, thickness)), UNIT_PIXEL, ctypes.byref(pen))
+        gdiplus.GdipCreatePen1(_argb(rgb[0], rgb[1], rgb[2], body_a), width, UNIT_PIXEL, ctypes.byref(pen))
         gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
         gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
         gdiplus.GdipDrawEllipse(g, pen, c - radius, c - radius, 2.0 * radius, 2.0 * radius)
@@ -480,9 +522,25 @@ class NativeMarkerWindow(NativeArrowWindow):
                 x1, y1 = c + (radius + 11) * math.cos(a), c - (radius + 11) * math.sin(a)
                 gdiplus.GdipDrawLine(g, pen, x0, y0, x1, y1)
         gdiplus.GdipDeletePen(pen)
+        core = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(rgb[0], rgb[1], rgb[2], 255.0), max(1.2, width * 0.4), UNIT_PIXEL, ctypes.byref(core))
+        gdiplus.GdipSetPenStartCap(core, LINE_CAP_ROUND)
+        gdiplus.GdipSetPenEndCap(core, LINE_CAP_ROUND)
+        gdiplus.GdipDrawEllipse(g, core, c - radius, c - radius, 2.0 * radius, 2.0 * radius)
+        if retro:
+            d = radius * 0.7071
+            gdiplus.GdipDrawLine(g, core, c - d, c - d, c + d, c + d)
+            gdiplus.GdipDrawLine(g, core, c + d, c - d, c - d, c + d)
+        else:
+            for angle in (90.0, 210.0, 330.0):
+                a_ = math.radians(angle)
+                x0, y0 = c + (radius + 3) * math.cos(a_), c - (radius + 3) * math.sin(a_)
+                x1, y1 = c + (radius + 11) * math.cos(a_), c - (radius + 11) * math.sin(a_)
+                gdiplus.GdipDrawLine(g, core, x0, y0, x1, y1)
+        gdiplus.GdipDeletePen(core)
 
     @staticmethod
-    def _draw_hud_marker(g, c: float, radius: float, thickness: float, retro: bool, rgb) -> None:
+    def _draw_hud_marker(g, c: float, radius: float, thickness: float, retro: bool, rgb, opacity: float = 1.0) -> None:
         """The Elite HUD marker (hud_style.marker_geometry): dark keyline underneath, then the lines in the player's colour."""
         w = hud_style.hud_line_width(radius, thickness)
         geo = hud_style.marker_geometry(c, c, radius, retro, w)
@@ -503,7 +561,7 @@ class NativeMarkerWindow(NativeArrowWindow):
         stroke(key)
         gdiplus.GdipDeletePen(key)
         pen = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(_argb(rgb[0], rgb[1], rgb[2], 255.0), w, UNIT_PIXEL, ctypes.byref(pen))
+        gdiplus.GdipCreatePen1(_argb(rgb[0], rgb[1], rgb[2], 255.0 * max(0.05, min(1.0, float(opacity)))), w, UNIT_PIXEL, ctypes.byref(pen))
         gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
         gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
         stroke(pen)
@@ -516,3 +574,10 @@ class NativeMarkerWindow(NativeArrowWindow):
             gdiplus.GdipSetSolidFillColor(brush, _argb(rgb[0], rgb[1], rgb[2], 255.0))
             gdiplus.GdipFillEllipse(g, brush, c - d, c - d, 2.0 * d, 2.0 * d)
             gdiplus.GdipDeleteBrush(brush)
+        # Thin crisp core in the full colour, fully opaque, so the marker stays steady at low opacity.
+        core = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(rgb[0], rgb[1], rgb[2], 255.0), max(1.2, w * 0.4), UNIT_PIXEL, ctypes.byref(core))
+        gdiplus.GdipSetPenStartCap(core, LINE_CAP_ROUND)
+        gdiplus.GdipSetPenEndCap(core, LINE_CAP_ROUND)
+        stroke(core)
+        gdiplus.GdipDeletePen(core)

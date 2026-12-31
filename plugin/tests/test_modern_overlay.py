@@ -59,7 +59,8 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(set(scene), {mo.ID_PREFIX + "arrow"})
         cx, cy = mo.canvas_point(0.625, 0.758, 3440, 1440)
         pts = scene[mo.ID_PREFIX + "arrow"]["vector"]
-        self.assertEqual(len(pts), 8, "the round arrow's closed silhouette (shaft sides, head rim, tip)")
+        self.assertGreaterEqual(len(pts), 8, "the round arrow's closed silhouette")
+        self.assertEqual(pts[0], pts[-1], "closed")
         xs = [p["x"] for p in pts]
         self.assertTrue(min(xs) < cx < max(xs), "the arrow is drawn around its configured centre")
 
