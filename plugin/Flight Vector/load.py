@@ -23,7 +23,7 @@ except ImportError:
     from planet_up import PlanetUpProbe
 
 PLUGIN_NAME = "Flight Vector"
-VERSION = "0.2.0-next.4"
+VERSION = "0.2.0"
 DEFAULTS = {
     "enabled": True,
     "retrograde": True,
@@ -47,11 +47,13 @@ DEFAULTS = {
     "arrow_y": 73.0,
     "arrow_size": 190,
     "arrow_yaw": -10.0,
-    "arrow_tilt": 25.0,
-    "arrow_style": "tube",      # "tube": a round shaft and cone (default again 2026-12-31); "chevron": the Elite HUD chevron; "flat": the flat arrow
+    "arrow_tilt": 35.0,
+    # "dart": a faceted dart with chevrons trailing behind it (holo.py), the default since 2026-12-31.
+    "arrow_style": "dart",      # "tube": a round shaft and cone ; "chevron": the Elite HUD chevron; "flat": the flat arrow
+    # "holo": tapered blades through a broken ring, matching the dart;
     # "hud": the Elite HUD markers (broken-ring prograde, ring with an X and diagonal ticks for retrograde);
     # "classic": the earlier circle with three ticks / circle with an X.
-    "marker_style": "hud",
+    "marker_style": "holo",
     # Experimental: log an estimate of the planet's "up" while near a planet (for a possible attitude indicator). Off by default.
     "log_planet_up": False,    # "tube": a round shaft and cone; "flat": the flat arrow
     # Keep the arrow on the hologram as the game swings the camera about the cockpit (needs ED-UP's version 2 exporter), with the
@@ -64,7 +66,7 @@ DEFAULTS = {
     "accel_color_down": "#FF3030",
     # 0 = raw, 1 = heaviest (0.5 s time constant).
     "smoothing": 0.6,
-    "prefs_version": 8,
+    "prefs_version": 9,
     "options_geometry": [],   # the Options window's [width, height, x, y]
 }
 
@@ -78,6 +80,7 @@ _RESET_IN = {
     6: ("arrow_size", "arrow_y", "arrow_yaw"),   # back to the earlier size, up a little, turned a little left onto the hologram
     7: ("arrow_style",),   # the Elite HUD chevron becomes the default arrow; tube and flat stay available in the options
     8: ("arrow_style",),   # back to the tube arrow as the default (the chevron stays selectable)
+    9: ("arrow_style", "marker_style", "arrow_tilt"),   # the dart and its markers; straight ahead reads best from a little higher
 }
 
 _reader: TelemetryReader | None = None

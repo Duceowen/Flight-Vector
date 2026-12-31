@@ -16,8 +16,8 @@ from typing import List, Tuple
 
 Pt = Tuple[float, float]
 
-MARKER_STYLES = ("hud", "classic")
-ARROW_STYLES = ("chevron", "tube", "flat")
+MARKER_STYLES = ("holo", "hud", "classic")
+ARROW_STYLES = ("dart", "chevron", "tube", "flat")
 
 PRO_BREAK_DEG = 16.0        # half the break in the prograde ring, each side of a tick
 PRO_TICKS = (90.0, 180.0, 0.0)

@@ -371,7 +371,7 @@ class Overlay:
             self.sink.show(prograde=None, retrograde=None, view=view, speed=0.0, metres=True, width=rect[2], height=rect[3],
                            color=self._color, radius_px=14, thickness_px=2, arrow_at=at,
                            arrow_px=max(20, int(prefs.get("arrow_size", 190))), arrow_view=self._arrow_view(),
-                           marker_style=str(self.prefs.get("marker_style", "hud")),
+                           marker_style=str(self.prefs.get("marker_style", "holo")),
                            smoothing=float(prefs.get("smoothing", 0.6)))
         else:
             user32.ShowWindow(self._hwnd, 0)
@@ -478,7 +478,7 @@ class Overlay:
                                radius_px=max(4, int(prefs.get("size", 14))), thickness_px=max(1, int(prefs.get("thickness", 2))),
                                arrow_at=arrow_at, arrow_px=max(20, int(prefs.get("arrow_size", 190))),
                                arrow_view=self._arrow_view(),
-                           marker_style=str(self.prefs.get("marker_style", "hud")),
+                           marker_style=str(self.prefs.get("marker_style", "holo")),
                                smoothing=float(prefs.get("smoothing", 0.6)))
             else:
                 self.sink.hide()
@@ -521,7 +521,7 @@ class Overlay:
         win.show_marker(x + w * at[0], y + h * at[1], max(4, int(prefs.get("size", 14))), max(1, int(prefs.get("thickness", 2))),
                         # The player's colour, easing to the slowing-down colour while braking. Colour only; opacity is unchanged.
                         retro, self._marker_color(), float(prefs.get("opacity", 0.6)),
-                        str(prefs.get("marker_style", "hud")))
+                        str(prefs.get("marker_style", "holo")))
 
     def _arrow_inputs(self, frame):
         """(direction (right, up, forward) or None, (x, y) fractions of the game window): locked to the cockpit when the telemetry
@@ -621,7 +621,7 @@ class Overlay:
 
     def _arrow_view(self) -> "arrow_scene.View":
         return arrow_scene.View(float(self.prefs.get("arrow_yaw", -10.0)), float(self.prefs.get("arrow_tilt", 25.0)),
-                                style=str(self.prefs.get("arrow_style", "chevron")))
+                                style=str(self.prefs.get("arrow_style", "dart")))
 
     def _show_native(self, view, rect, arrow_at) -> None:
         if self._native is None:

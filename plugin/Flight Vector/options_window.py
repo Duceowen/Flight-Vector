@@ -22,11 +22,13 @@ INDICATOR_CHOICES = (
     ("both", "Both"),
 )
 SHAPE_CHOICES = (
+    ("dart", "Dart with chevrons"),
     ("chevron", "Elite HUD chevron"),
     ("tube", "Round (tube and cone)"),
     ("flat", "Flat"),
 )
 MARKER_STYLE_CHOICES = (
+    ("holo", "Hologram (matches the dart)"),
     ("hud", "Elite HUD"),
     ("classic", "Classic (circle and ticks)"),
 )
@@ -220,7 +222,7 @@ class OptionsWindow:
                 placement.set(dict(PLACEMENT_CHOICES)["fixed"])
         r = self._slider(page, r, "Left / right (% of the game window)", "arrow_x", 0, 100, step=0.1, after=moved)
         r = self._slider(page, r, "Up / down (% of the game window)", "arrow_y", 0, 100, step=0.1, after=moved)
-        r, self._vars["arrow_style"] = self._choice(page, r, "Shape", SHAPE_CHOICES, str(p.get("arrow_style", "tube")),
+        r, self._vars["arrow_style"] = self._choice(page, r, "Shape", SHAPE_CHOICES, str(p.get("arrow_style", "dart")),
                                                     lambda v: self._set("arrow_style", v))
         r = self._slider(page, r, "Size (px)", "arrow_size", 40, 400)
         r = self._slider(page, r, "View angle (deg, 0 = from behind)", "arrow_yaw", -180, 180)
@@ -233,7 +235,7 @@ class OptionsWindow:
 
         r = self._section(page, r, "Prograde / retrograde markers")
         r, self._vars["marker_style"] = self._choice(page, r, "Style", MARKER_STYLE_CHOICES,
-                                                    str(p.get("marker_style", "hud")),
+                                                    str(p.get("marker_style", "holo")),
                                                     lambda v: self._set("marker_style", v))
         r = self._slider(page, r, "Marker size (px)", "size", 6, 40)
         r = self._slider(page, r, "Line thickness (px)", "thickness", 1, 6)

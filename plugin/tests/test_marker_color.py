@@ -28,7 +28,7 @@ class MarkerColorTests(unittest.TestCase):
         o._markers = {"pro": win, "retro": win}
         o.prefs = {"color": "#25f807", "opacity": 0.4}
         o._show_marker("pro", (0.5, 0.5), (0, 0, 3440, 1440), retro=False)
-        self.assertEqual(win.show_marker.call_args.args[7], "hud")
+        self.assertEqual(win.show_marker.call_args.args[7], "holo")
         o.prefs["marker_style"] = "classic"
         o._show_marker("retro", (0.5, 0.5), (0, 0, 3440, 1440), retro=True)
         self.assertEqual(win.show_marker.call_args.args[7], "classic")

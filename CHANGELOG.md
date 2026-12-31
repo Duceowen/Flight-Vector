@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.0 (2026-12-31)
+
+- Fixes for the indicator dropping out in turns and spins.
+- The native part loads through a winmm.dll pass-through beside flightvector.dll, replacing the earlier d3d11.dll,
+  so it works alongside edup-next. edup-next files are only read.
+- New default arrow "dart": a faceted dart with two chevrons trailing behind it. New default markers "holo": tapered blades
+  through a broken ring. The tube, chevron and flat arrows and the Elite HUD and classic markers stay selectable.
+- The prograde and retrograde markers turn the slow-down colour again when the ship brakes, with hysteresis and a short blend.
+- Opacity no longer makes the arrow and markers look like they flash: the windows are drawn at full window opacity and the
+  opacity setting applies to the body only, with opaque outlines and marker cores.
+- Fixed the missing is_below_deadzone import that stopped the overlay drawing.
+
 ## 0.2.0-next.4 (2026-12-31)
 
 ### Elite HUD markers and chevron arrow

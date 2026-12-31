@@ -17,6 +17,11 @@ import math
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
+try:
+    import holo
+except ImportError:  # pragma: no cover - package import
+    from . import holo  # type: ignore
+
 Vec3 = Tuple[float, float, float]
 Pt = Tuple[float, float]
 
@@ -31,6 +36,7 @@ class View:
     # "solid": a shaft and a four-sided pyramid head.
     # "tube": a round shaft (a cylinder) with a round cone for the head, smooth-shaded (asked for 2026-12-05: the flat one read
     # as flat).
+    # "dart": a faceted dart with two chevrons trailing behind it (holo.py), painted by dart_steps rather than as faces.
     # "chevron": the Elite HUD chevron, outlined and lightly filled (chosen 2026-12-31).
     style: str = "tube"
 
@@ -97,6 +103,9 @@ def build(direction: Sequence[float], cx: float, cy: float, length: float, view:
     def pr(p: Vec3):
         return project(p, view, cx, cy, length)
 
+    if view.style == "dart":
+        outline = holo.arrow_path(a, holo.roll_target(a, _unit(_inverse_view((0.0, 0.0, -1.0), view))), pr)
+        return ArrowScene(shaft=[], shaft_width=1.0, tip=outline[0], edges=[outline], outline=outline)
     if view.style == "flat":
         return _build_flat(at, pr, view, c)
     if view.style == "chevron":
@@ -131,6 +140,16 @@ def build(direction: Sequence[float], cx: float, cy: float, length: float, view:
     for q in c2:
         edges.append([q[0], tip2])
     return ArrowScene(shaft=[t2, b2], shaft_width=(kt + kb) / 2.0, faces=faces, tip=tip2, edges=edges)
+
+
+def dart_steps(direction: Sequence[float], cx: float, cy: float, length: float, view: View, opacity: float,
+               previous: Optional[Vec3] = None, ease: float = 1.0):
+    """holo's paint steps for the dart, and which way its broad side faces (pass it back in for a smooth roll)."""
+    a = _unit((float(direction[0]), float(direction[1]), float(direction[2])))
+    eye = _unit(_inverse_view((0.0, 0.0, -1.0), view))
+    light = _unit(_inverse_view((-0.45, 0.75, -0.5), view))      # fixed to the viewer: above and to the left
+    broad = holo.roll_target(a, eye, previous, ease)
+    return holo.arrow_steps(a, broad, eye, light, lambda p: project(p, view, cx, cy, length), length, opacity), broad
 
 
 def _chaikin(points: List[Pt], rounds: int) -> List[Pt]:

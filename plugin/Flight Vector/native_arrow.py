@@ -16,6 +16,7 @@ from ctypes import wintypes
 from typing import Callable, Optional, Sequence, Tuple
 
 import arrow_scene
+import holo
 import hud_style
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -47,6 +48,7 @@ LINE_CAP_ROUND = 2
 LINE_JOIN_ROUND = 2
 KEYLINE = (12, 6, 0)          # the dark outline drawn under the HUD lines, so they read over bright backgrounds
 FILL_MODE_ALTERNATE = 0
+FILL_MODE_WINDING = 1
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
@@ -140,6 +142,7 @@ _sig(gdiplus.GdipSetPenStartCap, _GP, ctypes.c_void_p, ctypes.c_int)
 _sig(gdiplus.GdipSetPenEndCap, _GP, ctypes.c_void_p, ctypes.c_int)
 _sig(gdiplus.GdipSetPenLineJoin, _GP, ctypes.c_void_p, ctypes.c_int)
 _sig(gdiplus.GdipDeletePen, _GP, ctypes.c_void_p)
+_sig(gdiplus.GdipSetPenWidth, _GP, ctypes.c_void_p, ctypes.c_float)
 _sig(gdiplus.GdipSetPenColor, _GP, ctypes.c_void_p, ctypes.c_uint32)
 _sig(gdiplus.GdipCreateSolidFill, _GP, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p))
 _sig(gdiplus.GdipDeleteBrush, _GP, ctypes.c_void_p)
@@ -153,6 +156,13 @@ _sig(gdiplus.GdipDrawLine, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float
 _sig(gdiplus.GdipDrawArc, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
      ctypes.c_float, ctypes.c_float)
 _sig(gdiplus.GdipFillEllipse, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float)
+_sig(gdiplus.GdipCreatePath, _GP, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+_sig(gdiplus.GdipDeletePath, _GP, ctypes.c_void_p)
+_sig(gdiplus.GdipStartPathFigure, _GP, ctypes.c_void_p)
+_sig(gdiplus.GdipAddPathPolygon, _GP, ctypes.c_void_p, ctypes.POINTER(PointF), ctypes.c_int)
+_sig(gdiplus.GdipAddPathLine2, _GP, ctypes.c_void_p, ctypes.POINTER(PointF), ctypes.c_int)
+_sig(gdiplus.GdipDrawPath, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
+_sig(gdiplus.GdipFillPath, _GP, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 _sig(gdiplus.GdipDeleteGraphics, _GP, ctypes.c_void_p)
 _sig(gdiplus.GdipDisposeImage, _GP, ctypes.c_void_p)
 
@@ -177,6 +187,46 @@ def _points(pts: Sequence[Tuple[float, float]]):
     return arr
 
 
+def _tone(rgb, tone: float) -> Tuple[float, float, float]:
+    """holo's tones: 0 the dark keyline, 1 the player's colour, 2 white."""
+    if tone <= 1.0:
+        return tuple(k + max(0.0, tone) * (c - k) for k, c in zip(KEYLINE, rgb))  # type: ignore[return-value]
+    return tuple(c + min(1.0, tone - 1.0) * (255.0 - c) for c in rgb)  # type: ignore[return-value]
+
+
+def paint(g, steps, rgb) -> None:
+    """Paint holo's steps. Each step is one path, so its polygons never darken or brighten where they touch."""
+    pen, brush = ctypes.c_void_p(), ctypes.c_void_p()
+    gdiplus.GdipCreatePen1(0, 1.0, UNIT_PIXEL, ctypes.byref(pen))
+    gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
+    gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
+    gdiplus.GdipSetPenLineJoin(pen, LINE_JOIN_ROUND)
+    gdiplus.GdipCreateSolidFill(0, ctypes.byref(brush))
+    try:
+        for kind, polys, width, tone, alpha in steps:
+            path = ctypes.c_void_p()
+            if not polys or gdiplus.GdipCreatePath(FILL_MODE_WINDING, ctypes.byref(path)) != 0:
+                continue
+            for poly in polys:
+                if kind == "open":
+                    gdiplus.GdipStartPathFigure(path)
+                    gdiplus.GdipAddPathLine2(path, _points(poly), len(poly))
+                else:
+                    gdiplus.GdipAddPathPolygon(path, _points(poly), len(poly))
+            colour = _argb(*_tone(rgb, tone), 255.0 * alpha)
+            if kind == "fill":
+                gdiplus.GdipSetSolidFillColor(brush, colour)
+                gdiplus.GdipFillPath(g, brush, path)
+            else:
+                gdiplus.GdipSetPenColor(pen, colour)
+                gdiplus.GdipSetPenWidth(pen, width)
+                gdiplus.GdipDrawPath(g, pen, path)
+            gdiplus.GdipDeletePath(path)
+    finally:
+        gdiplus.GdipDeletePen(pen)
+        gdiplus.GdipDeleteBrush(brush)
+
+
 class NativeArrowWindow:
     CLASS_NAME = "FlightVectorArrowWindow"
 
@@ -196,6 +246,9 @@ class NativeArrowWindow:
         self._topmost_at = 0.0
         self.frames = 0
         self.errors = 0
+        self._broad = None                            # which way the dart's broad side faced last frame, and when
+        self._broad_at = 0.0
+        self._drawn = None                            # what a marker's canvas holds: it is only redrawn when that changes
 
     # -- lifetime --------------------------------------------------------------------------------------------------
     def _proc(self, hwnd, msg, wparam, lparam):
@@ -268,6 +321,7 @@ class NativeArrowWindow:
         if self._memdc:
             gdi32.DeleteDC(self._memdc)
         self._memdc = self._dib = self._old = None
+        self._drawn = None
         self._bits = ctypes.c_void_p()
         self._size = 0
 
@@ -415,8 +469,17 @@ class NativeArrowWindow:
         if not self._ensure_canvas(size):
             return False
         half = size / 2.0
-        scene = arrow_scene.build(direction, half, half, float(length_px), view)
-        self._draw(scene, float(length_px), color, opacity)
+        if view.style == "dart":
+            now = time.monotonic()
+            dt = now - self._broad_at
+            ease = 1.0 if dt > 0.5 else 1.0 - math.exp(-dt / 0.15)
+            steps, self._broad = arrow_scene.dart_steps(direction, half, half, float(length_px), view, opacity, self._broad, ease)
+            self._broad_at = now
+            gdiplus.GdipGraphicsClear(self._graphics, 0)
+            paint(self._graphics, steps, _rgb(color))
+            gdiplus.GdipFlush(self._graphics, 1)
+        else:
+            self._draw(arrow_scene.build(direction, half, half, float(length_px), view), float(length_px), color, opacity)
         return self._present(size, centre_x, centre_y, opacity)
 
     def _present(self, size: int, centre_x: float, centre_y: float, opacity: float) -> bool:
@@ -465,18 +528,26 @@ class NativeMarkerWindow(NativeArrowWindow):
         if not self._ensure_window():
             return False
         hud = style != "classic"
-        if hud:
+        if style == "holo":
+            reach = holo.marker_reach(radius)
+        elif hud:
             reach = hud_style.marker_extent(radius, retro) + hud_style.hud_line_width(radius, thickness) + 4
         else:
             reach = radius + 14 + thickness
         size = (int(2 * reach) + 2) | 1
         if not self._ensure_canvas(size):
             return False
+        wanted = (radius, thickness, retro, color, opacity, style)
+        if wanted == self._drawn:
+            return self._present(size, centre_x, centre_y, opacity)
+        self._drawn = wanted
         g = self._graphics
         r, gr, b = _rgb(color)
         gdiplus.GdipGraphicsClear(g, 0)
         c = size / 2.0
-        if hud:
+        if style == "holo":
+            paint(g, holo.marker_steps(c, float(radius), float(thickness), retro, opacity), (r, gr, b))
+        elif hud:
             self._draw_hud_marker(g, c, float(radius), float(thickness), retro, (r, gr, b), opacity)
         else:
             self._draw_classic_marker(g, c, radius, thickness, retro, (r, gr, b), opacity)
