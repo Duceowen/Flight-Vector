@@ -413,13 +413,14 @@ class Overlay:
                 docked = bool(frame.flags & FLAG_DOCKED)
                 menu = bool(frame.flags & FLAG_MENU)
                 deadzone = float(self.deadzone_getter())
-                too_slow = frame.speed < deadzone
+                too_slow = is_below_deadzone(frame.speed, deadzone, self._was_shown)
                 now = time.monotonic()
                 if too_slow:
                     if self._below_since is None:
                         self._below_since = now
-                    was_fast = self._cruise_speed is not None and self._cruise_speed > deadzone + 15.0
-                    if not dip_hides(now - self._below_since, was_fast):
+                    was_fast = self._cruise_speed is not None and self._cruise_speed > max(15.0, deadzone)
+                    if not dip_hides(now - self._below_since, self._was_shown and was_fast,
+                                     previous_speed=self._cruise_speed):
                         too_slow = False
                 else:
                     self._below_since = None
@@ -433,7 +434,7 @@ class Overlay:
                 show = not game and not docked and not menu and not too_slow and (prograde_ok or retro_ok or arrow_ok)
                 reason = ("shown" if show else "game-state:" + game if game else "docked-or-menu" if (docked or menu) else
                           "below-deadzone" if too_slow else "no-valid-marker")
-                if show and frame.speed > deadzone + 15.0:
+                if show and frame.speed > max(15.0, deadzone):
                     self._cruise_speed = float(frame.speed)
                 if self._was_shown and not show and self._cruise_speed is not None and self._cruise_speed > deadzone + 15.0:
                     if reason != self._logged_hide:
