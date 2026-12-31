@@ -371,6 +371,7 @@ class Overlay:
             self.sink.show(prograde=None, retrograde=None, view=view, speed=0.0, metres=True, width=rect[2], height=rect[3],
                            color=self._color, radius_px=14, thickness_px=2, arrow_at=at,
                            arrow_px=max(20, int(prefs.get("arrow_size", 190))), arrow_view=self._arrow_view(),
+                           marker_style=str(self.prefs.get("marker_style", "holo")),
                            smoothing=float(prefs.get("smoothing", 0.6)))
         else:
             user32.ShowWindow(self._hwnd, 0)
@@ -477,6 +478,7 @@ class Overlay:
                                radius_px=max(4, int(prefs.get("size", 14))), thickness_px=max(1, int(prefs.get("thickness", 2))),
                                arrow_at=arrow_at, arrow_px=max(20, int(prefs.get("arrow_size", 190))),
                                arrow_view=self._arrow_view(),
+                           marker_style=str(self.prefs.get("marker_style", "holo")),
                                smoothing=float(prefs.get("smoothing", 0.6)))
             else:
                 self.sink.hide()
@@ -517,9 +519,9 @@ class Overlay:
                 return
         prefs = self.prefs
         win.show_marker(x + w * at[0], y + h * at[1], max(4, int(prefs.get("size", 14))), max(1, int(prefs.get("thickness", 2))),
-                        # The colour the player chose, always: the acceleration tint passes through dark shades, which on these thin
-                        # lines looked like the markers dimming and brightening. The arrow keeps the tint.
-                        retro, str(prefs.get("color", "#FF7100")), float(prefs.get("opacity", 0.6)))
+                        # The player's colour, easing to the slowing-down colour while braking. Colour only; opacity is unchanged.
+                        retro, self._marker_color(), float(prefs.get("opacity", 0.6)),
+                        str(prefs.get("marker_style", "holo")))
 
     def _arrow_inputs(self, frame):
         """(direction (right, up, forward) or None, (x, y) fractions of the game window): locked to the cockpit when the telemetry
@@ -562,6 +564,46 @@ class Overlay:
         du, dv = getattr(self, "_last_shift", (0.0, 0.0))
         return view, (ax + du, ay + dv)
 
+    def _marker_color(self) -> str:
+        """The prograde and retrograde markers' colour: the player's colour while holding speed or speeding up, easing to the
+        slowing-down colour while braking. Only the colour changes. Hysteresis (on at -4 m/s^2, off above -2 m/s^2) and a
+        0.3 s blend either way keep it from flickering at the threshold."""
+        from accel_color import parse_hex, to_hex
+        prefs = self.prefs
+        base = str(prefs.get("color", "#FF7100"))
+        now = time.monotonic()
+        st = getattr(self, "_marker_tint", None)
+        if st is None or now - st["at"] > 1.0:
+            st = self._marker_tint = {"at": now, "t": 0.0, "braking": False}
+        dt = max(0.0, now - st["at"])
+        st["at"] = now
+        if not prefs.get("accel_colors", True):
+            st["braking"] = False
+            st["t"] = 0.0
+            return base
+        accel_obj = getattr(self, "_accel", None)
+        a = float(getattr(accel_obj, "accel", 0.0) or 0.0)
+        if st["braking"]:
+            if a > -2.0:
+                st["braking"] = False
+        elif a <= -4.0:
+            st["braking"] = True
+        step = dt / 0.3
+        st["t"] = min(1.0, st["t"] + step) if st["braking"] else max(0.0, st["t"] - step)
+        t = st["t"]
+        if t <= 0.0:
+            return base
+        k = t * t * (3.0 - 2.0 * t)
+        b = parse_hex(base)
+        d = parse_hex(str(prefs.get("accel_color_down", "#FF3030")), (255.0, 48.0, 48.0))
+        rgb = [b[i] + (d[i] - b[i]) * k for i in range(3)]
+        # Blending green to red directly dips in brightness; keep the brightest channel at the endpoints' level.
+        peak = max(rgb)
+        want = max(b) + (max(d) - max(b)) * k
+        if 0.0 < peak < want:
+            rgb = [c * want / peak for c in rgb]
+        return to_hex(tuple(rgb))
+
     def _arrow_color(self, frame) -> str:
         """The arrow's colour: the base colour, easing to green while speeding up and red while slowing down (accel_color.py).
         Only a new telemetry frame is folded in, so ticks that re-read the same frame do not read as zero acceleration."""
@@ -579,7 +621,7 @@ class Overlay:
 
     def _arrow_view(self) -> "arrow_scene.View":
         return arrow_scene.View(float(self.prefs.get("arrow_yaw", -10.0)), float(self.prefs.get("arrow_tilt", 25.0)),
-                                style=str(self.prefs.get("arrow_style", "tube")))
+                                style=str(self.prefs.get("arrow_style", "dart")))
 
     def _show_native(self, view, rect, arrow_at) -> None:
         if self._native is None:

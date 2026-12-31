@@ -139,7 +139,8 @@ class TubeTests(unittest.TestCase):
         self.assertEqual(depths, sorted(depths, reverse=True), "painted far to near")
         self.assertLess(s.tip[1], 0, "forward points up the screen, into the distance")
         shades = [f.shade for f in s.faces]
-        self.assertGreater(max(shades) - min(shades), 0.3, "shaded across the round surface")
+        self.assertGreater(max(shades) - min(shades), 0.15, "shaded across the round surface")
+        self.assertGreater(min(shades), 0.7, "gentle: no dark side, so brightness holds as the arrow turns")
 
     def test_silhouette_for_line_renderers(self):
         s = a.build((0.6, 0.1, 0.8), 0, 0, 100, a.View(-10, 25))

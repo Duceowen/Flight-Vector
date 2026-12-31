@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.2.0 (2026-12-31)
+
+- Fixes for the indicator dropping out in turns and spins.
+- The native part loads through a winmm.dll pass-through beside flightvector.dll, replacing the earlier d3d11.dll,
+  so it works alongside edup-next. edup-next files are only read.
+- New default arrow "dart": a faceted dart with two chevrons trailing behind it. New default markers "holo": tapered blades
+  through a broken ring. The tube, chevron and flat arrows and the Elite HUD and classic markers stay selectable.
+- The prograde and retrograde markers turn the slow-down colour again when the ship brakes, with hysteresis and a short blend.
+- Opacity no longer makes the arrow and markers look like they flash: the windows are drawn at full window opacity and the
+  opacity setting applies to the body only, with opaque outlines and marker cores.
+- Fixed the missing is_below_deadzone import that stopped the overlay drawing.
+
+## 0.2.0-next.4 (2026-12-31)
+
+### Elite HUD markers and chevron arrow
+- New default look for the prograde / retrograde markers (style "hud"): thin lines with a dark keyline. Prograde is a ring broken into
+  three arcs with ticks at the top, left and right that start on the ring, plus a centre dot. Retrograde is a full ring with an X
+  reaching the ring, open at the centre, and four short diagonal ticks outside.
+- New default arrow shape "chevron": a swept Elite HUD chevron with a notched tail and an inner echo line, lying level with the ship
+  like the flat arrow. It keeps the acceleration colour, the cockpit lock and the direction handling.
+- Options: "Style" under the markers (Elite HUD / Classic) and "Elite HUD chevron" under the arrow Shape. The old markers and the
+  tube and flat arrows are unchanged and can be picked again.
+- The HUD markers cap the line thickness: 2 px at marker size 39, scaled with the size, between 1.5 and 3 px, so thickness 6 does
+  not make them chunky.
+- Saved settings from before this version get the chevron once (prefs version 7); the colour setting is unchanged.
+- Modern Overlay route: the HUD markers are approximated with lines and circles, and the chevron adds its echo line.
+
 ## 0.2.0-next.3 (2026-12-31)
 
 ### Loader (two-file `version.dll` stub + `flightvector.dll`)
