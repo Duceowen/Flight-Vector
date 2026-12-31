@@ -46,7 +46,7 @@ class CanvasMappingTests(unittest.TestCase):
 
 class SceneTests(unittest.TestCase):
     def test_only_visible_items(self):
-        scene = mo.scene_payloads(prograde=(0.5, 0.5), width=3440, height=1440)
+        scene = mo.scene_payloads(prograde=(0.5, 0.5), width=3440, height=1440, marker_style="classic")
         self.assertEqual(set(scene), {mo.ID_PREFIX + "pro-ring"})
         ring = scene[mo.ID_PREFIX + "pro-ring"]
         self.assertEqual((ring["x"], ring["y"]), (640, round(720 / 2.6875)))
@@ -59,7 +59,8 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(set(scene), {mo.ID_PREFIX + "arrow"})
         cx, cy = mo.canvas_point(0.625, 0.758, 3440, 1440)
         pts = scene[mo.ID_PREFIX + "arrow"]["vector"]
-        self.assertEqual(len(pts), 8, "the round arrow's closed silhouette (shaft sides, head rim, tip)")
+        self.assertGreaterEqual(len(pts), 8, "the round arrow's closed silhouette")
+        self.assertEqual(pts[0], pts[-1], "closed")
         xs = [p["x"] for p in pts]
         self.assertTrue(min(xs) < cx < max(xs), "the arrow is drawn around its configured centre")
 
@@ -67,7 +68,7 @@ class SceneTests(unittest.TestCase):
         self.assertEqual(mo.scene_payloads(view=(0, 0, 1), width=100, height=100), {})
 
     def test_retrograde_is_ring_and_slash(self):
-        scene = mo.scene_payloads(retrograde=(0.2, 0.3), width=1280, height=960)
+        scene = mo.scene_payloads(retrograde=(0.2, 0.3), width=1280, height=960, marker_style="classic")
         self.assertEqual(set(scene), {mo.ID_PREFIX + "retro-ring", mo.ID_PREFIX + "retro-slash"})
 
     def test_every_payload_parses_as_modern_overlay_legacy(self):
@@ -141,7 +142,7 @@ class LookupTests(unittest.TestCase):
 class LegacyLineTests(unittest.TestCase):
     def test_shape_line(self):
         import json
-        p = mo.scene_payloads(prograde=(0.5, 0.5), width=1280, height=960, color="red")[mo.ID_PREFIX + "pro-ring"]
+        p = mo.scene_payloads(prograde=(0.5, 0.5), width=1280, height=960, color="red", marker_style="classic")[mo.ID_PREFIX + "pro-ring"]
         line = mo.legacy_line(p)
         self.assertTrue(line.endswith(b"\n"))
         d = json.loads(line)
@@ -204,15 +205,15 @@ class SinkTests(unittest.TestCase):
     def test_clears_only_what_disappears(self):
         sent = []
         sink, _ = _sink(send=lambda p: sent.append(p) or True)
-        sink.show(prograde=(0.5, 0.5), view=(0, 0, 1), arrow_at=(0.6, 0.77), speed=100, **SHOW)
+        sink.show(prograde=(0.5, 0.5), view=(0, 0, 1), arrow_at=(0.6, 0.77), speed=100, marker_style="classic", **SHOW)
         self.assertFalse([p for p in sent if p["type"] == "legacy_clear"], "nothing to clear on the first frame")
         sent.clear()
         sink._bucket = mo.TokenBucket(rate=1e9, burst=1e9)
-        sink.show(prograde=None, view=(0, 0, 1), arrow_at=(0.6, 0.77), speed=100, **SHOW)   # prograde went off
+        sink.show(prograde=None, view=(0, 0, 1), arrow_at=(0.6, 0.77), speed=100, marker_style="classic", **SHOW)   # prograde went off
         clears = [p["id"] for p in sent if p["type"] == "legacy_clear"]
         self.assertEqual(clears, [mo.ID_PREFIX + "pro-ring"])
         sent.clear()
-        sink.show(prograde=None, view=(0, 0, 1), arrow_at=(0.6, 0.77), speed=100, **SHOW)
+        sink.show(prograde=None, view=(0, 0, 1), arrow_at=(0.6, 0.77), speed=100, marker_style="classic", **SHOW)
         self.assertFalse([p for p in sent if p["type"] == "legacy_clear"], "no repeated clears")
         sent.clear()
         sink.hide()
@@ -232,9 +233,9 @@ class SinkTests(unittest.TestCase):
         sent = []
         sink, _ = _sink(send=lambda p: sent.append(p) or True)
         sink._bucket = mo.TokenBucket(rate=1e9, burst=1e9)
-        sink.show(prograde=(0.5, 0.5), width=1280, height=960, smoothing=1.0)
+        sink.show(prograde=(0.5, 0.5), width=1280, height=960, smoothing=1.0, marker_style="classic")
         sent.clear()
-        sink.show(prograde=(0.9, 0.5), width=1280, height=960, smoothing=1.0)
+        sink.show(prograde=(0.9, 0.5), width=1280, height=960, smoothing=1.0, marker_style="classic")
         x = [p for p in sent if p["id"] == mo.ID_PREFIX + "pro-ring"][0]["x"]
         self.assertGreaterEqual(x, 640)
         self.assertLess(x, 1152, "a jump is eased in, not taken at once")

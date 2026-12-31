@@ -327,6 +327,11 @@ struct Velocity {
     double prevT = 0;
     float prevP[3] = {0, 0, 0};
     void reset() { head = count = 0; havePrev = false; }
+    // The world's origin moved by `by`: the same flight in new coordinates, so the window moves with it.
+    void shift(const float by[3]) {
+        for (int k = 1; k <= count; ++k) for (int c = 0; c < 3; ++c) p_[(head + kCap - k) % kCap][c] += by[c];
+        for (int c = 0; c < 3; ++c) prevP[c] += by[c];
+    }
     void add(const float eye[3], double now) {
         if (havePrev && now > prevT) {
             const double dt = now - prevT;
@@ -425,17 +430,18 @@ struct Velocity {
 // plugin's deadzone hides the whole indicator, until the speed settles and the repeats become identical again. The positions
 // themselves still advance with the ship, so their slope stays on the true speed. A hover that alternates between two eyes
 // (steps of +783 and -783 m/s, flown 2026-12-10) has slope ~0, which is what the median failed to give.
-inline bool readVelocity(const Velocity& vel, float out[3]) {
+inline bool readVelocity(const Velocity& vel, float out[3], float angularRateDegPerSec = 0.0f) {
     float full[3], recent[3];
     const bool haveFull = vel.slope(full);
-    const bool haveRecent = vel.slope(recent, 0.15);
+    const bool fastSpin = angularRateDegPerSec > 30.0f;
+    const bool haveRecent = vel.slope(recent, fastSpin ? 0.13 : 0.15);
     const float recentSpeed = haveRecent ? std::sqrt(dot3(recent, recent)) : 0.0f;
     const float fullSpeed = haveFull ? std::sqrt(dot3(full, full)) : 0.0f;
     const float* src = nullptr;
     // Under 30 m/s the short window still wobbles on a hover whose eyes alternate (about 12 m/s in the test of that
-    // case); the half-second fit is the one that sits near zero. Above 30 the short window is real motion, and it must
-    // win even when the longer fit has been dragged down by an older bad eye.
-    if (haveRecent && recentSpeed >= 30.0f && recentSpeed <= Velocity::kMaxStepSpeed) src = recent;
+    // case); the half-second fit is the one that sits near zero. Above 30 the short window is real motion, and during
+    // a fast spin (> 30 deg/s) a 0.5 s chord averages across a wide curved arc and collapses speed, so the short window wins.
+    if (haveRecent && (recentSpeed >= 30.0f || fastSpin) && recentSpeed <= Velocity::kMaxStepSpeed) src = recent;
     else if (haveFull && fullSpeed <= Velocity::kMaxStepSpeed) src = full;
     else if (haveRecent) src = recent;
     else if (!vel.get(out)) return false;
@@ -452,7 +458,8 @@ inline bool readVelocity(const Velocity& vel, float out[3]) {
 struct VelocityHold {
     static constexpr float kMaxDecel = 2000.0f;   // m/s^2, above any ship in normal space
     static constexpr double kGiveUp = 0.08;       // seconds an impossibly low reading must persist before it is believed
-    static constexpr double kGap = 0.5;           // seconds to repeat the last velocity when the window is empty
+    static constexpr double kGap = 2.0;           // seconds to repeat the last velocity when the window is empty (as long as noteRejected
+                                                  // repeats the last frame: with less, the frames after a gap said "no velocity")
     float last[3] = {0, 0, 0};
     double lastAt = 0;
     double rejectSince = -1.0;        // < 0 when the current reading is believable
@@ -478,9 +485,9 @@ struct VelocityHold {
         // The eye still covering ground means this "stop" is the fit, not the ship (flight 2026-12-13: below-deadzone
         // for a few tenths of a second, and once for about 1.4 s, while the eye was still moving and the last
         // published speed was hundreds of m/s). Believe it only once the eye has slowed too. eyeSpeed < 0: unknown.
-        const bool eyeMoving = eyeSpeed >= 40.0f;
-        const bool collapsed = have && prev > 30.0f && sp < 15.0f && eyeMoving;
-        if (collapsed || (have && prev > 30.0f && sp + 8.0f < prev - allowed)) {
+        const bool eyeMoving = eyeSpeed >= 15.0f;
+        const bool collapsed = have && prev > 12.0f && sp < 8.0f && eyeMoving;
+        if (collapsed || (have && prev > 12.0f && sp + 8.0f < prev - allowed)) {
             if (rejectSince < 0.0) rejectSince = now;
             if (eyeMoving || now - rejectSince < kGiveUp) {
                 ++held;
@@ -515,7 +522,9 @@ struct EyeTrack {
     // Requiring 5 consecutive agreeing samples ignores those brief trades; real camera changes latch 2 frames later,
     // which the keepalive (noteRejected) already covers for short gaps.
     static constexpr int kSwitchAfter = 5;
-    enum Result { Reject = 0, Accept = 1, Reanchor = 2 };
+    // Shift: the same camera after the world's origin moved. Elite does that about every 5 km of flight (live 2026-12-27: 345 times in
+    // a day, each one a second without the vector): the eye jumps, but goes on at the velocity it had.
+    enum Result { Reject = 0, Accept = 1, Reanchor = 2, Shift = 3 };
     bool have = false;
     float last[3] = {0, 0, 0};
     double lastAt = 0;
@@ -528,9 +537,12 @@ struct EyeTrack {
     float pendingEye[3] = {0, 0, 0};
     double pendingNow = 0;
     Result pending = Reject;
-    uint64_t switches = 0;
+    uint64_t switches = 0, shifts = 0;
+    int moves = 0;                 // distinct eyes in the run after its first (a frame's own eye comes several times)
+    float shiftBy[3] = {0, 0, 0};  // after Shift: how far the origin moved
 
-    Result propose(const float eye[3], double now) {
+    // `velocity` (m/s): the ship's as measured so far, or null when unknown.
+    Result propose(const float eye[3], double now, const float* velocity = nullptr) {
         pending = Reject;
         if (!finite3(eye)) return Reject;
         for (int i = 0; i < 3; ++i) pendingEye[i] = eye[i];
@@ -549,11 +561,26 @@ struct EyeTrack {
             return Accept;
         }
         const double runDt = now - runAt;
-        if (run > 0 && runDt > 0.0 && runDt < 0.1 &&
+        if (run > 0 && runDt > 0.0 && runDt < 0.25 &&
             distance(eye, runEye) <= std::max(2.0f, kMaxSpeed * static_cast<float>(runDt < 0.02 ? runDt : 0.02))) {
+            const bool moved = distance(eye, runEye) > 0.0f;
             for (int i = 0; i < 3; ++i) runEye[i] = eye[i];
             runAt = now;
-            if (++run >= kSwitchAfter) {
+            ++run;
+            const float speed = velocity && finite3(velocity) ? std::sqrt(dot3(velocity, velocity)) : 0.0f;
+            if (speed > 20.0f) {
+                if (moved && ++moves >= 2 && now > runOriginAt) {
+                    float off[3];
+                    for (int i = 0; i < 3; ++i) off[i] = static_cast<float>((eye[i] - runOrigin[i]) / (now - runOriginAt)) - velocity[i];
+                    if (std::sqrt(dot3(off, off)) < std::max(15.0f, 0.3f * speed)) {
+                        for (int i = 0; i < 3; ++i) shiftBy[i] = eye[i] - last[i] - static_cast<float>(velocity[i] * elapsed);
+                        pending = Shift;
+                        return Shift;
+                    }
+                }
+                if (moves < 4) return Reject;                  // a few more frames to show whether it is the same flight
+            }
+            if (run >= kSwitchAfter) {
                 // A view that sits still is not the ship we were just flying (flight 2026-12-13: switching onto one
                 // published speed 0 and the plugin's deadzone hid the indicator for a fraction of a second).
                 const double span = now - runOriginAt;
@@ -567,16 +594,60 @@ struct EyeTrack {
         for (int i = 0; i < 3; ++i) { runEye[i] = eye[i]; runOrigin[i] = eye[i]; }
         runAt = runOriginAt = now;
         run = 1;
+        moves = 0;
         return Reject;
     }
     void commit() {
-        if (pending != Accept && pending != Reanchor) return;
+        if (pending == Reject) return;
         for (int i = 0; i < 3; ++i) last[i] = pendingEye[i];
         lastAt = pendingNow;
         have = true;
         run = 0;
         if (pending == Reanchor) ++switches;
+        if (pending == Shift) ++shifts;
         pending = Reject;
+    }
+};
+
+// Of the views that share an orientation, the one that actually travels: the ship's camera moves with the ship, the HUD's and holograms'
+// barely do. A view is recognised by where it should be by now. (It used to be "within 4 m of where it was": one late frame at speed, or
+// the origin moving, made the ship's camera a new view with no travel to its name, refused for up to a second. Live 2026-12-27.)
+struct TravelViews {
+    struct View { float p[3]; float v[3]; double moved, movedAt, seen; };
+    View views[4] = {};
+    View* current = nullptr;               // the ship's: the last one kept
+    static double score(const View& k, double now) { return k.moved * std::exp(-(now - k.seen) / 0.5); }
+    void reset() { *this = TravelViews{}; }
+    void shift(const float by[3]) { for (View& k : views) for (int i = 0; i < 3; ++i) k.p[i] += by[i]; }
+    bool keep(const float eye[3], double now) {
+        View* hit = nullptr;
+        float nearest = 0;
+        for (View& k : views) {
+            if (!(k.seen > 0) || now - k.seen > 2.0) continue;
+            const float dt = static_cast<float>(now - k.movedAt);
+            const float at[3] = {k.p[0] + k.v[0] * dt, k.p[1] + k.v[1] * dt, k.p[2] + k.v[2] * dt};
+            const float d = std::min(distance(eye, at), distance(eye, k.p));
+            if (d <= 4.0f + 0.5f * std::sqrt(dot3(k.v, k.v)) * dt && (!hit || d < nearest)) { hit = &k; nearest = d; }
+        }
+        if (!hit) {
+            for (View& k : views) if (!hit || k.seen < hit->seen) hit = &k;
+            if (hit == current) current = nullptr;
+            *hit = View{{eye[0], eye[1], eye[2]}, {0, 0, 0}, 0.0, now, now};
+        } else {
+            const float d = distance(eye, hit->p);
+            hit->moved = hit->moved * std::exp(-(now - hit->seen) / 1.5) + d;
+            hit->seen = now;
+            const double dt = now - hit->movedAt;
+            if (d > 0.0f && dt > 1e-3) {
+                for (int i = 0; i < 3; ++i) { hit->v[i] = static_cast<float>((eye[i] - hit->p[i]) / dt); hit->p[i] = eye[i]; }
+                hit->movedAt = now;
+            }
+        }
+        double best = 0;
+        for (const View& k : views) if (k.seen > 0) best = std::max(best, score(k, now));
+        if (best > 2.0 && score(*hit, now) < best) return false;
+        current = hit;
+        return true;
     }
 };
 
@@ -585,34 +656,62 @@ struct EyeTrack {
 // reversed camera was most of a second of silence (flight 2026-12-13: no-frame gaps of 40 ticks, about 0.5 s).
 struct OrientLock {
     bool have = false;
+    bool havePrev = false;
     float fwd[3] = {0, 0, 1};
     float up[3] = {0, 1, 0};
+    float prevFwd[3] = {0, 0, 1};
+    float prevUp[3] = {0, 1, 0};
     double at = 0;
+    double prevAt = 0;
     double switchedAt = -1.0;          // last time a different view replaced the lock; further switches wait
     float pendF[3] = {0, 0, 1};
     float pendU[3] = {0, 1, 0};
     int pend = 0;
     uint64_t switches = 0;
     void take(const float f[3], const float u[3], double now) {
+        if (have && now > at) {
+            for (int i = 0; i < 3; ++i) { prevFwd[i] = fwd[i]; prevUp[i] = up[i]; }
+            prevAt = at;
+            havePrev = true;
+        }
         for (int i = 0; i < 3; ++i) { fwd[i] = f[i]; up[i] = u[i]; }
         at = now;
         have = true;
         pend = 0;
     }
+    // True when (f, u) smoothly continues the angular velocity between (prevFwd, prevUp) and (fwd, up).
+    bool continuesSpin(const float f[3], const float u[3], double now) const {
+        if (!havePrev || !(at > prevAt) || !(now > at)) return false;
+        const double dt0 = at - prevAt, dt1 = now - at;
+        if (dt0 > 0.25 || dt1 > 0.5) return false;
+        const double dF0 = angleDeg(fwd, prevFwd), dU0 = angleDeg(up, prevUp);
+        if (dF0 < 0.2 && dU0 < 0.2) return false;
+        const double scale = dt1 / dt0;
+        float pf[3], pu[3];
+        for (int i = 0; i < 3; ++i) {
+            pf[i] = fwd[i] + static_cast<float>((fwd[i] - prevFwd[i]) * scale);
+            pu[i] = up[i] + static_cast<float>((up[i] - prevUp[i]) * scale);
+        }
+        const float nf = std::sqrt(dot3(pf, pf)), nu = std::sqrt(dot3(pu, pu));
+        if (!(nf > 1e-4f && nu > 1e-4f)) return false;
+        for (int i = 0; i < 3; ++i) { pf[i] /= nf; pu[i] /= nu; }
+        return angleDeg(f, pf) <= 18.0 && angleDeg(u, pu) <= 18.0;
+    }
     bool accept(const float f[3], const float u[3], double now) {
         if (!finite3(f) || !finite3(u)) return false;
         if (!have || now - at >= 0.7 || now <= at) { take(f, u, now); return true; }
-        const double lim = 5.0 + 400.0 * (now - at);
+        const double dt = now - at;
+        const double lim = 8.0 + 600.0 * dt;
         if (angleDeg(f, fwd) <= lim && angleDeg(u, up) <= lim) { take(f, u, now); return true; }
-        if (pend > 0 && angleDeg(f, pendF) < 4.0 && angleDeg(u, pendU) < 4.0) ++pend;
+        // Fast continuous spin across a hitch: skip the 0.3 s lockout if it smoothly continues the previous angular velocity.
+        if (continuesSpin(f, u, now)) { take(f, u, now); return true; }
+        if (pend > 0 && angleDeg(f, pendF) < 6.0 && angleDeg(u, pendU) < 6.0) ++pend;
         else {
             for (int i = 0; i < 3; ++i) { pendF[i] = f[i]; pendU[i] = u[i]; }
             pend = 1;
         }
         if (pend >= 3) {
-            // Two orientations trading every few frames (102 switches in one 5 s window, 2026-12-13) jerked the arrow.
-            // A continuous turn still updates above; only this jump to a different view waits.
-            if (switchedAt >= 0.0 && now - switchedAt < 0.3) return false;
+            if (switchedAt >= 0.0 && now - switchedAt < 0.3 && !continuesSpin(f, u, now)) return false;
             take(f, u, now);
             switchedAt = now;
             ++switches;
@@ -1110,11 +1209,17 @@ struct CenterFit {
     float q[kCap][4];
     int head = 0, count = 0;
     bool haveR = false;
+    bool locked = false;
     double r[3] = {0, 0, 0};
+    double hist[5][3] = {};
+    int histCount = 0, histHead = 0;
+    int goodFits = 0;
     uint64_t fits = 0, rejected = 0;
-    uint64_t rejectedFew = 0, rejectedTurn = 0, rejectedSolve = 0, rejectedR = 0, stray = 0;
+    uint64_t rejectedFew = 0, rejectedTurn = 0, rejectedSolve = 0, rejectedR = 0, rejectedAccel = 0, stray = 0;
     double minTurnDeg = 1.5;                // a window must turn this much to separate r from the centre's own travel
-    double maxR = 40.0;                     // metres; beyond this the fit is a bad solve, not a ship's cockpit
+    double maxR = 15.0;                     // metres; cockpit-to-CoM offset bound (beyond this is a bad solve)
+    double maxAccel = 60.0;                 // m/s^2; reject fits corrupted by boost/hard-braking linear acceleration
+    bool trustworthy() const { return haveR && (locked || goodFits >= 3); }
     void reset() { head = count = 0; }      // n.b. r is a property of the ship and survives a reset of the window
     void add(double now, const float eye[3], const uint32_t quatBits[2]) {
         if (count) {                                   // a coordinate re-anchor (kilometres in a frame) starts the window again
@@ -1234,38 +1339,51 @@ struct CenterFit {
     }
     double cand[3];
     for (int b = 0; b < 3; ++b) cand[b] = sol[b];
+    const double accel = std::sqrt(sol[3] * sol[3] + sol[4] * sol[4] + sol[5] * sol[5]);
+    if (!std::isfinite(accel) || accel > maxAccel) { ++rejected; ++rejectedAccel; return false; }
     const double len = std::sqrt(cand[0] * cand[0] + cand[1] * cand[1] + cand[2] * cand[2]);
     if (!std::isfinite(len) || len > maxR) { ++rejected; ++rejectedR; return false; }
-    if (haveR && std::sqrt((cand[0]-r[0])*(cand[0]-r[0]) + (cand[1]-r[1])*(cand[1]-r[1]) + (cand[2]-r[2])*(cand[2]-r[2])) > maxR) {
-        ++rejected; ++rejectedR; return false;       // a different ship: not this one's offset, do not drag the learned one
+    // Push candidate into rolling 5-sample median buffer to kill single-window outliers before EMA/lock.
+    for (int b = 0; b < 3; ++b) hist[histHead][b] = cand[b];
+    histHead = (histHead + 1) % 5;
+    if (histCount < 5) ++histCount;
+    double med[3];
+    for (int b = 0; b < 3; ++b) {
+        double tmp[5];
+        for (int k = 0; k < histCount; ++k) tmp[k] = hist[k][b];
+        for (int i = 1; i < histCount; ++i) {
+            const double x = tmp[i]; int j = i - 1;
+            while (j >= 0 && tmp[j] > x) { tmp[j + 1] = tmp[j]; --j; }
+            tmp[j + 1] = x;
+        }
+        med[b] = histCount % 2 ? tmp[histCount / 2] : 0.5 * (tmp[histCount / 2 - 1] + tmp[histCount / 2]);
     }
-    // The offset is a property of the ship, not a running average: once a few fits agree, lock it. A loose 40 m bound let
-    // later fits drag the centre from (8,-16,10) to (-11,-2,-3) mid-flight (log 2026-12-11), swinging the velocity with it.
-    // Accept a new value only while learning, or when several consecutive fits say the ship really changed (a large,
-    // consistent disagreement), not one noisy fit.
     if (!haveR) {
-        for (int b = 0; b < 3; ++b) r[b] = cand[b];
+        for (int b = 0; b < 3; ++b) r[b] = med[b];
         haveR = true;
+        goodFits = 1;
         stray = 0;
     } else {
-        const double diff = std::sqrt((cand[0]-r[0])*(cand[0]-r[0]) + (cand[1]-r[1])*(cand[1]-r[1]) + (cand[2]-r[2])*(cand[2]-r[2]));
-        if (diff < 2.0) {
-            if (fits < 8) {                       // still learning: tighten the average, then freeze
-                const double weight = 1.0 / (static_cast<double>(fits) + 1.0);
-                for (int b = 0; b < 3; ++b) r[b] += weight * (cand[b] - r[b]);
+        const double diff = std::sqrt((med[0]-r[0])*(med[0]-r[0]) + (med[1]-r[1])*(med[1]-r[1]) + (med[2]-r[2])*(med[2]-r[2]));
+        if (diff < 1.5) {
+            if (!locked) {
+                for (int b = 0; b < 3; ++b) r[b] += 0.25 * (med[b] - r[b]);
+                if (++goodFits >= 6) locked = true;
             }
             stray = 0;
-        } else if (++stray >= 6) {                // six fits in a row: a different ship, start learning it
-            for (int b = 0; b < 3; ++b) r[b] = cand[b];
+        } else if (++stray >= 8) {                // eight consistent disagreements: a different ship, re-learn
+            for (int b = 0; b < 3; ++b) r[b] = med[b];
+            goodFits = 1;
+            locked = false;
             stray = 0;
         }
     }
     ++fits;
     return true;
 }
-    // The centre for an eye and the ship's quaternion: eye - R r. Until the fit has enough turns, the eye itself (no correction).
+    // The centre for an eye and the ship's quaternion: eye - R r. Until the fit is trustworthy, fall back to raw eye.
     void center(const float eye[3], const uint32_t quatBits[2], float out[3]) const {
-        if (!haveR || fits < 2) { for (int i = 0; i < 3; ++i) out[i] = eye[i]; return; }
+        if (!trustworthy()) { for (int i = 0; i < 3; ++i) out[i] = eye[i]; return; }
         float qq[4], rr[3] = {static_cast<float>(r[0]), static_cast<float>(r[1]), static_cast<float>(r[2])}, w[3];
         unpackQuat(quatBits, qq);
         turn(qq, rr, w);

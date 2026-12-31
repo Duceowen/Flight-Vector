@@ -1,9 +1,66 @@
 # Changelog
 
-## 0.1.7
+## 0.2.0 (2026-12-31)
 
-- The prograde and retrograde markers always keep the colour you choose. They used to take the arrow's green and red as your
-  speed changed, and the shades in between made them look like they were dimming and brightening. The arrow still changes colour.
+- Fixes for the indicator dropping out in turns and spins.
+- The native part loads through a winmm.dll pass-through beside flightvector.dll, replacing the earlier d3d11.dll,
+  so it works alongside edup-next. edup-next files are only read.
+- New default arrow "dart": a faceted dart with two chevrons trailing behind it. New default markers "holo": tapered blades
+  through a broken ring. The tube, chevron and flat arrows and the Elite HUD and classic markers stay selectable.
+- The prograde and retrograde markers turn the slow-down colour again when the ship brakes, with hysteresis and a short blend.
+- Opacity no longer makes the arrow and markers look like they flash: the windows are drawn at full window opacity and the
+  opacity setting applies to the body only, with opaque outlines and marker cores.
+- Fixed the missing is_below_deadzone import that stopped the overlay drawing.
+
+## 0.2.0-next.4 (2026-12-31)
+
+### Elite HUD markers and chevron arrow
+- New default look for the prograde / retrograde markers (style "hud"): thin lines with a dark keyline. Prograde is a ring broken into
+  three arcs with ticks at the top, left and right that start on the ring, plus a centre dot. Retrograde is a full ring with an X
+  reaching the ring, open at the centre, and four short diagonal ticks outside.
+- New default arrow shape "chevron": a swept Elite HUD chevron with a notched tail and an inner echo line, lying level with the ship
+  like the flat arrow. It keeps the acceleration colour, the cockpit lock and the direction handling.
+- Options: "Style" under the markers (Elite HUD / Classic) and "Elite HUD chevron" under the arrow Shape. The old markers and the
+  tube and flat arrows are unchanged and can be picked again.
+- The HUD markers cap the line thickness: 2 px at marker size 39, scaled with the size, between 1.5 and 3 px, so thickness 6 does
+  not make them chunky.
+- Saved settings from before this version get the chevron once (prefs version 7); the colour setting is unchanged.
+- Modern Overlay route: the HUD markers are approximated with lines and circles, and the chevron adds its echo line.
+
+## 0.2.0-next.3 (2026-12-31)
+
+### Loader (two-file `version.dll` stub + `flightvector.dll`)
+- Split the native loader out of `d3d11.dll` into two files:
+  - `version.dll`: minimal x64 pass-through stub forwarding all 17 exports of `C:\Windows\System32\version.dll` verbatim by exact name and ordinal (1-17), spawning a guarded one-time background thread to `LoadLibrary` `flightvector.dll` from its own directory (never under loader lock), and acting silently as a pure pass-through if `flightvector.dll` is missing or fails to load.
+  - `flightvector.dll`: standalone Flight Vector payload containing all D3D12 hooks, reading `flight_vector.ini` and writing `flight_vector_logs` beside itself, with zero `d3d11.dll` exports.
+- Added `native/fv_version_proxy_test.cpp` verifying all 17 exports resolve by exact name and ordinal and that `GetFileVersionInfoSizeW`, `GetFileVersionInfoW`, `VerQueryValueW`, and `VerLanguageNameW` return byte-for-byte identical results through the stub.
+
+### Spin & Dropout Robustness
+- **Turning-centre fit (`CenterFit`)**: tightened offset bound from 40 m to 15 m, rejected fits under high linear acceleration (> 60 m/s^2), added 5-sample median + EMA smoothing with convergence locking (`trustworthy()`), and enabled `use_turning_centre = 1` by default under D3D12 (falling back to raw eye until trustworthy).
+- **Short-window velocity during fast spins (`readVelocity`)**: uses the 0.13 s regression window whenever camera angular rate exceeds 30 deg/s even below 30 m/s, preventing slow-speed spins from collapsing across a 0.5 s chord.
+- **Velocity hold & orientation lock**: lowered `VelocityHold` protection floor to 12 m/s (eye speed >= 15 m/s); raised `OrientLock` continuous-turn limit to 600 deg/s and added smooth angular-velocity continuation to skip the 0.3 s switch lockout across brief hitches; widened `EyeTrack` run hitch tolerance to 0.25 s.
+- **D3D12 camera scanner (`drain12`)**: added a hot pass prioritizing recent camera VA ranges on good routes, raised per-submission budgets (`goodBudget=2048`, `otherBudget=512/1024`, `descriptorBudget=512`), added adaptive cockpit `fy` tracking with wide-band fallback when starved (> 1.0 s) plus `oth` rejection-distribution logging, and extended `noteRejected` keepalives through empty/`oth`-filtered submissions.
+- **EDMC plugin (`flight_state.py`, `overlay.py`, `load.py`)**: added deadzone hysteresis (stay shown down to `0.6 * deadzone`), stretched slow-hide grace to 0.8 s when previous speed > 15 m/s, and bumped plugin version to `0.2.0-next.3`.
+
+## Unreleased (0.2.0-next.2)
+
+- No more dropouts of up to a second while flying. Elite moves its coordinate origin every 5 km or so; the reader took that for another
+  camera and started again. It now carries the velocity across.
+- A late frame at speed no longer makes the reader refuse the ship's own camera.
+- A view that narrows quickly (looking at a panel) is no longer refused for up to 2 s.
+- The log's 5 second summary gives the origin shifts and the longest silence.
+
+## 0.2.0-next.1 (EDUP:Next version, pre-release)
+
+- A separate version for EDUP:Next, which draws the game in Direct3D 12. The DirectX 11 version for ED-UP carries on as 0.1.x.
+- Its own installer: it checks EDUP:Next is there, keeps any other mod's `d3d11.dll` as a backup, and changes no EDUP:Next file.
+
+- Reads the camera from Direct3D 12 when edup-next draws the game. Install the DLL as `d3d11.dll` in the game folder (edup-next
+  ignores that file, but the game still loads it). Only the system's D3D12 functions are watched; edup-next is not touched.
+- Hides at a standstill: cameras left over in recycled memory, and views measured from the cockpit (seen when a side panel
+  opens), are no longer taken for the ship's camera.
+- The prograde and retrograde markers keep the chosen colour; only the arrow turns green or red with the acceleration.
+- Tested against a mock D3D12 program (`native/fv_d3d12_test.cpp`) and flown on edup-next alpha 10 (flat).
 
 ## 0.1.6
 

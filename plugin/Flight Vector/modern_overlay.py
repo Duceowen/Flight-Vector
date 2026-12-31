@@ -21,16 +21,20 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
-    from . import arrow_scene  # type: ignore
+    from . import arrow_scene, hud_style  # type: ignore
 except ImportError:
     import arrow_scene  # type: ignore
+    import hud_style  # type: ignore
 
 BASE_WIDTH = 1280.0
 BASE_HEIGHT = 960.0
 ID_PREFIX = "flightvector-"
+HUD_IDS = 16
 PLUGIN_NAME = "Flight Vector"
 ARROW_ID = ID_PREFIX + "arrow"   # the whole arrow as one polyline: one item per frame keeps under the spam limit
-IDS = tuple(ID_PREFIX + n for n in ("pro-ring", "retro-ring", "retro-slash")) + (ARROW_ID,)
+IDS = tuple(ID_PREFIX + n for n in ("pro-ring", "retro-ring", "retro-slash")) + (ARROW_ID,) + (
+    ID_PREFIX + "arrow-echo",) + tuple(ID_PREFIX + "hud-%d" % i for i in range(HUD_IDS))
+# The HUD markers are sent as separate lines and circles (Modern Overlay has no arcs): up to HUD_ITEMS ids per marker.
 # Smoothing 1.0 is this time constant (seconds); the arrow and markers settle about 63 % of a change in that long.
 MAX_SMOOTHING_TAU = 0.5
 
@@ -59,9 +63,10 @@ def scene_payloads(*, prograde=None, retrograde=None, view=None, speed=None, met
                    width: float, height: float, mode: str = "fill", color: str = "#39FF14",
                    radius_px: int = 24, thickness_px: int = 3,
                    arrow_at: Optional[Tuple[float, float]] = None, arrow_px: int = 190, arrow_view=None,
-                   ttl: int = 1) -> Dict[str, Dict[str, Any]]:
+                   ttl: int = 1, marker_style: str = "hud") -> Dict[str, Dict[str, Any]]:
     """The LegacyOverlay shapes visible this frame, by id. prograde/retrograde: client fractions (u, v) or None.
-    view: (right, up, forward) or None. arrow_at: client fractions of the arrow's centre, or None for no arrow."""
+    view: (right, up, forward) or None. arrow_at: client fractions of the arrow's centre, or None for no arrow.
+    marker_style "hud" draws the Elite HUD markers from lines and circles; "classic" the earlier circles."""
     scale, _, _ = canvas_transform(width, height, mode)
     r = max(2.0, radius_px / scale)
     out: Dict[str, Dict[str, Any]] = {}
@@ -71,19 +76,45 @@ def scene_payloads(*, prograde=None, retrograde=None, view=None, speed=None, met
         d.update(fields)
         out[item_id] = d
 
+    hud_ids = iter(ID_PREFIX + "hud-%d" % i for i in range(HUD_IDS))
+
+    def hud_marker(x: float, y: float, retro: bool) -> None:
+        w = hud_style.hud_line_width(radius_px, thickness_px) / scale
+        geo = hud_style.marker_geometry(x, y, r, retro, w * scale)
+        th = max(1, int(round(w)))
+        if geo["circle"]:
+            shape(next(hud_ids), shape="circle", fill="", x=int(round(x)), y=int(round(y)), radius=round(r, 2), thickness=th)
+        for a0, a1 in geo["arcs"]:
+            shape(next(hud_ids), shape="vect", vector=[_pt(p) for p in hud_style.arc_points(x, y, r, a0, a1)], thickness=th)
+        for line in geo["lines"]:
+            shape(next(hud_ids), shape="vect", vector=[_pt(p) for p in line], thickness=th)
+        if geo["dot"] > 0:
+            d = geo["dot"] / scale
+            shape(next(hud_ids), shape="circle", fill=color, x=int(round(x)), y=int(round(y)), radius=round(max(1.0, d), 2),
+                  thickness=1)
+
+    hud = marker_style != "classic"
     if prograde is not None:
         x, y = canvas_point(prograde[0], prograde[1], width, height, mode)
-        shape(IDS[0], shape="circle", fill="", x=int(round(x)), y=int(round(y)), radius=round(r, 2), thickness=thickness_px)
+        if hud:
+            hud_marker(x, y, retro=False)
+        else:
+            shape(IDS[0], shape="circle", fill="", x=int(round(x)), y=int(round(y)), radius=round(r, 2), thickness=thickness_px)
     if retrograde is not None:
         x, y = canvas_point(retrograde[0], retrograde[1], width, height, mode)
-        d = r * 0.7
-        shape(IDS[1], shape="circle", fill="", x=int(round(x)), y=int(round(y)), radius=round(r, 2), thickness=thickness_px)
-        shape(IDS[2], shape="vect", vector=[_pt((x - d, y + d)), _pt((x + d, y - d))])
+        if hud:
+            hud_marker(x, y, retro=True)
+        else:
+            d = r * 0.7
+            shape(IDS[1], shape="circle", fill="", x=int(round(x)), y=int(round(y)), radius=round(r, 2), thickness=thickness_px)
+            shape(IDS[2], shape="vect", vector=[_pt((x - d, y + d)), _pt((x + d, y - d))])
     if view is not None and arrow_at is not None:
         cx, cy = canvas_point(arrow_at[0], arrow_at[1], width, height, mode)
         length = max(8.0, arrow_px / scale)
         scene = arrow_scene.build(view, cx, cy, length, arrow_view or arrow_scene.View())
         shape(ARROW_ID, shape="vect", vector=[_pt(p) for p in arrow_scene.single_path(scene)])
+        if getattr(scene, "hud", False) and len(scene.echo) >= 2:
+            shape(ID_PREFIX + "arrow-echo", shape="vect", vector=[_pt(p) for p in scene.echo])
     return out
 
 
@@ -278,7 +309,7 @@ class ModernOverlaySink:
 
     def show(self, *, prograde=None, retrograde=None, view=None, speed=None, metres=False, width: int, height: int,
              color: str = "#FF7100", radius_px: int = 24, thickness_px: int = 3, arrow_at=None, arrow_px: int = 190,
-             arrow_view=None, smoothing: float = 0.6) -> None:
+             arrow_view=None, smoothing: float = 0.6, marker_style: str = "hud") -> None:
         if not self._installed:
             return
         now = time.monotonic()
@@ -296,7 +327,7 @@ class ModernOverlaySink:
         scene = scene_payloads(prograde=prograde, retrograde=retrograde, view=view, speed=speed, metres=metres,
                                width=width, height=height, mode=self._scale_mode(), color=color,
                                radius_px=radius_px, thickness_px=thickness_px, arrow_at=arrow_at, arrow_px=arrow_px,
-                               arrow_view=arrow_view)
+                               arrow_view=arrow_view, marker_style=marker_style)
         gone = [i for i in self._visible if i not in scene]
         batch = list(scene.values()) + [clear_payload(i) for i in gone]
         if not batch or not self._bucket.take(len(batch), now):

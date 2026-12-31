@@ -17,6 +17,11 @@ import math
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
+try:
+    import holo
+except ImportError:  # pragma: no cover - package import
+    from . import holo  # type: ignore
+
 Vec3 = Tuple[float, float, float]
 Pt = Tuple[float, float]
 
@@ -31,6 +36,8 @@ class View:
     # "solid": a shaft and a four-sided pyramid head.
     # "tube": a round shaft (a cylinder) with a round cone for the head, smooth-shaded (asked for 2026-12-05: the flat one read
     # as flat).
+    # "dart": a faceted dart with two chevrons trailing behind it (holo.py), painted by dart_steps rather than as faces.
+    # "chevron": the Elite HUD chevron, outlined and lightly filled (chosen 2026-12-31).
     style: str = "tube"
 
 
@@ -51,6 +58,8 @@ class ArrowScene:
     tip: Pt = (0.0, 0.0)
     edges: List[List[Pt]] = field(default_factory=list)  # every edge as polylines, for line-only renderers
     outline: List[Pt] = field(default_factory=list)      # the flat style's outline, closed (first point repeated)
+    echo: List[Pt] = field(default_factory=list)         # the chevron style's inner echo line
+    hud: bool = False                                    # the chevron style: outlined and lightly filled, not shaded faces
 
 
 def _unit(a: Vec3) -> Vec3:
@@ -94,8 +103,13 @@ def build(direction: Sequence[float], cx: float, cy: float, length: float, view:
     def pr(p: Vec3):
         return project(p, view, cx, cy, length)
 
+    if view.style == "dart":
+        outline = holo.arrow_path(a, holo.roll_target(a, _unit(_inverse_view((0.0, 0.0, -1.0), view))), pr)
+        return ArrowScene(shaft=[], shaft_width=1.0, tip=outline[0], edges=[outline], outline=outline)
     if view.style == "flat":
         return _build_flat(at, pr, view, c)
+    if view.style == "chevron":
+        return _build_chevron(at, pr, view, a, b, c)
     if view.style == "tube":
         return _build_tube(at, pr, view, a, b, c)
 
@@ -126,6 +140,16 @@ def build(direction: Sequence[float], cx: float, cy: float, length: float, view:
     for q in c2:
         edges.append([q[0], tip2])
     return ArrowScene(shaft=[t2, b2], shaft_width=(kt + kb) / 2.0, faces=faces, tip=tip2, edges=edges)
+
+
+def dart_steps(direction: Sequence[float], cx: float, cy: float, length: float, view: View, opacity: float,
+               previous: Optional[Vec3] = None, ease: float = 1.0):
+    """holo's paint steps for the dart, and which way its broad side faces (pass it back in for a smooth roll)."""
+    a = _unit((float(direction[0]), float(direction[1]), float(direction[2])))
+    eye = _unit(_inverse_view((0.0, 0.0, -1.0), view))
+    light = _unit(_inverse_view((-0.45, 0.75, -0.5), view))      # fixed to the viewer: above and to the left
+    broad = holo.roll_target(a, eye, previous, ease)
+    return holo.arrow_steps(a, broad, eye, light, lambda p: project(p, view, cx, cy, length), length, opacity), broad
 
 
 def _chaikin(points: List[Pt], rounds: int) -> List[Pt]:
@@ -177,6 +201,251 @@ def rounded_outline() -> List[Pt]:
 
 
 _OUTLINE = rounded_outline()
+
+
+def _chevron_shapes():
+    try:
+        from hud_style import CHEVRON_OUTLINE, CHEVRON_ECHO
+    except ImportError:  # pragma: no cover - package import
+        from .hud_style import CHEVRON_OUTLINE, CHEVRON_ECHO  # type: ignore
+    return CHEVRON_OUTLINE, CHEVRON_ECHO
+
+
+# The 3D chevron (2026-12-31: the flat one lay in the ship's plane and, seen from behind or from the side at the usual
+# tilt, collapsed into a thin sliver). A thick bevelled wing plate, plus a fin of the same chevron shape standing
+# perpendicular to it, so from every direction some face is seen at an angle and the silhouette keeps its body.
+CHEVRON_HALF_T = 0.075       # half thickness of the wing plate, in arrow lengths
+CHEVRON_BEVEL = 0.035        # how far the bevel cuts in from the plate's edge, and down from its face
+CHEVRON_FIN_HALF = 0.20      # how far the fin reaches above and below the centre plane
+CHEVRON_FIN_T = 0.034        # half thickness of the fin
+CHEVRON_MIN_WIDTH = 0.30     # the silhouette's narrowest width, as a share of the full wing span, never below this
+
+
+def _inset(poly, d):
+    """A simple polygon moved inward by about d: each vertex along the bisector of its two edges' inward normals."""
+    n = len(poly)
+    area = sum(poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1] for i in range(n))
+    sign = 1.0 if area > 0 else -1.0
+    out = []
+    for i in range(n):
+        p, c, q = poly[i - 1], poly[i], poly[(i + 1) % n]
+        normals = []
+        for s, e in ((p, c), (c, q)):
+            dx, dy = e[0] - s[0], e[1] - s[1]
+            L = math.hypot(dx, dy) or 1.0
+            normals.append((-dy / L * sign, dx / L * sign))
+        bx, by = normals[0][0] + normals[1][0], normals[0][1] + normals[1][1]
+        bl = math.hypot(bx, by)
+        if bl < 1e-9:
+            out.append(c)
+            continue
+        bx, by = bx / bl, by / bl
+        cos_half = max(0.35, bx * normals[0][0] + by * normals[0][1])
+        out.append((c[0] + bx * d / cos_half, c[1] + by * d / cos_half))
+    return out
+
+
+def _clip_half(poly, keep_positive, cut=0.0):
+    """Sutherland-Hodgman clip of a polygon to across >= cut (or <= cut)."""
+    out = []
+    n = len(poly)
+    inside = (lambda v: v >= cut - 1e-12) if keep_positive else (lambda v: v <= cut + 1e-12)
+    for i in range(n):
+        s, e = poly[i], poly[(i + 1) % n]
+        si, ei = inside(s[1]), inside(e[1])
+        if si:
+            out.append(s)
+        if si != ei and abs(e[1] - s[1]) > 1e-12:
+            t = (cut - s[1]) / (e[1] - s[1])
+            out.append((s[0] + t * (e[0] - s[0]), cut))
+    return out
+
+
+def _hull(points):
+    pts = sorted(set((round(x, 6), round(y, 6)) for x, y in points))
+    if len(pts) <= 2:
+        return pts
+
+    def cross(o, p, q):
+        return (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    return lower[:-1] + upper[:-1]
+
+
+def _min_width(hull):
+    """The narrowest width of a convex hull over all directions."""
+    if len(hull) < 3:
+        return 0.0
+    best = float("inf")
+    for i in range(len(hull)):
+        p, q = hull[i], hull[(i + 1) % len(hull)]
+        ex, ey = q[0] - p[0], q[1] - p[1]
+        L = math.hypot(ex, ey)
+        if L < 1e-9:
+            continue
+        nx, ny = -ey / L, ex / L
+        ds = [(r[0] - p[0]) * nx + (r[1] - p[1]) * ny for r in hull]
+        best = min(best, max(ds) - min(ds))
+    return best
+
+
+def _build_chevron(at, pr, view: View, a: Vec3, b: Vec3, c: Vec3) -> ArrowScene:
+    """The Elite HUD chevron with 3D volume: a thick bevelled wing plate lying level with the ship and a fin of the same
+    chevron shape standing perpendicular to it (above and below), both solid and shaded by a fixed light. The outline is
+    the silhouette of the whole solid, so it stays a closed shape from every direction, and the echo line is kept while
+    the wing's face is seen well enough to read it."""
+    outline2, echo2 = _chevron_shapes()
+    eye = _unit(_inverse_view((0.0, 0.0, -1.0), view))
+    light = _unit(_inverse_view((-0.35, 0.85, -0.6), view))     # fixed to the viewer: above and a little left
+
+    def wing(u, v, h):
+        return at(u, v, h)
+
+    def fin(u, v, s):
+        return at(u, s, v)
+
+    wing_face = abs(_dot(c, eye))
+
+    # Minimum silhouette width: the projected cross-section against the full wing span at the same place.
+    span = math.dist(pr(at(0.0, 0.26))[0], pr(at(0.0, -0.26))[0])
+    cross = [pr(at(0.0, sb * 0.26, sc * CHEVRON_HALF_T))[0] for sb in (-1, 1) for sc in (-1, 1)]
+    cross += [pr(at(0.0, sb * CHEVRON_FIN_T, sc * CHEVRON_FIN_HALF))[0] for sb in (-1, 1) for sc in (-1, 1)]
+    narrow = _min_width(_hull(cross))
+    grow = 1.0
+    if span > 1e-6 and narrow < CHEVRON_MIN_WIDTH * span:
+        grow = min(2.5, CHEVRON_MIN_WIDTH * span / max(narrow, 1e-6))
+    ht = CHEVRON_HALF_T * grow
+    fh = CHEVRON_FIN_HALF * grow
+
+    polys = []   # (points3d, outward normal, kind)
+
+    def add_prism(shape, place, half_t, bevel, kind):
+        inner = _inset(shape, bevel)
+        top = [place(u, v, half_t) for u, v in inner]
+        bot = [place(u, v, -half_t) for u, v in inner]
+        rim_t = [place(u, v, half_t - bevel) for u, v in shape]
+        rim_b = [place(u, v, -(half_t - bevel)) for u, v in shape]
+        up = _unit(_sub(place(0.0, 0.0, 1.0), place(0.0, 0.0, 0.0)))
+        centre = place(sum(u for u, _ in shape) / len(shape), sum(v for _, v in shape) / len(shape), 0.0)
+        polys.append((top, up, kind + "-top"))
+        polys.append((bot, (-up[0], -up[1], -up[2]), kind + "-bottom"))
+        n = len(shape)
+        for i in range(n):
+            j = (i + 1) % n
+            mid = tuple((rim_t[i][k] + rim_t[j][k] + rim_b[i][k] + rim_b[j][k]) / 4.0 for k in range(3))
+            out = _sub(mid, centre)
+            out = _sub(out, tuple(_dot(out, up) * up[k] for k in range(3)))
+            if _dot(out, out) < 1e-12:
+                continue
+            out = _unit(out)
+            polys.append(([rim_t[i], rim_t[j], rim_b[j], rim_b[i]], out, kind + "-wall"))
+            polys.append(([top[i], top[j], rim_t[j], rim_t[i]],
+                          _unit(tuple(out[q] + up[q] for q in range(3))), kind + "-bevel"))
+            polys.append(([rim_b[i], rim_b[j], bot[j], bot[i]],
+                          _unit(tuple(out[q] - up[q] for q in range(3))), kind + "-bevel"))
+
+    add_prism(outline2, wing, ht, CHEVRON_BEVEL, "wing")
+    for positive in (True, False):
+        part = _clip_half(outline2, positive)
+        part = [(u, v / 0.26 * fh) for u, v in part]
+        part = _clip_half(part, positive, ht if positive else -ht)
+        if len(part) >= 3:
+            add_prism(part, fin, CHEVRON_FIN_T, 0.012, "fin")
+
+    faces: List[Face] = []
+    for poly, normal, kind in polys:
+        if _dot(normal, eye) <= 0.0:
+            continue
+        projected = [pr(q) for q in poly]
+        diffuse = max(0.0, _dot(normal, light))
+        shade = 0.70 + 0.30 * diffuse          # high floor: the body stays bright whichever way it faces
+        if kind.startswith("fin"):
+            shade *= 0.92
+        faces.append(Face([p[0] for p in projected], sum(p[2] for p in projected) / len(projected), min(1.0, shade),
+                          edge=False))
+    faces.sort(key=lambda f: -f.depth)
+
+    hull = _hull([pr(q)[0] for poly, _, _ in polys for q in poly])
+    outline = hull + [hull[0]] if hull else []
+
+    echo: List[Pt] = []
+    if wing_face > 0.33:
+        h = ht if _dot(c, eye) >= 0 else -ht
+        echo = [pr(wing(u, v, h))[0] for u, v in echo2]
+    return ArrowScene(shaft=[], shaft_width=1.0, faces=faces, tip=pr(at(0.5))[0], edges=[outline], outline=outline,
+                      echo=echo, hud=True)
+
+
+def _silhouette(polys, eye: Vec3, pr) -> List[Pt]:
+    """The outline of the visible solid: edges between a front face and a back face (or with no neighbour), chained into one
+    closed polyline, retracing where pieces meet. Keeps the chevron's notches, unlike the convex hull."""
+    def key(p):
+        return (round(p[0], 5), round(p[1], 5), round(p[2], 5))
+    edges = {}
+    for poly, normal, kind in polys:
+        front = _dot(normal, eye) > 0.0
+        n = len(poly)
+        for i in range(n):
+            p, q = poly[i], poly[(i + 1) % n]
+            if key(p) == key(q):
+                continue
+            k = tuple(sorted((key(p), key(q))))
+            edges.setdefault(k, []).append((front, p, q))
+    segs = []
+    for items in edges.values():
+        fronts = [it for it in items if it[0]]
+        backs = [it for it in items if not it[0]]
+        if fronts and (backs or len(items) == 1):
+            segs.append((fronts[0][1], fronts[0][2]))
+        elif fronts and len(fronts) >= 1 and not backs:
+            segs.append((fronts[0][1], fronts[0][2]))
+    # chain
+    adj = {}
+    for i, (p, q) in enumerate(segs):
+        adj.setdefault(key(p), []).append(i)
+        adj.setdefault(key(q), []).append(i)
+    used = set()
+    loops = []
+    for i in range(len(segs)):
+        if i in used:
+            continue
+        used.add(i)
+        p, q = segs[i]
+        loop = [p, q]
+        while True:
+            cur = loop[-1]
+            nxt = None
+            for j in adj.get(key(cur), []):
+                if j not in used:
+                    nxt = j
+                    break
+            if nxt is None:
+                break
+            used.add(nxt)
+            a_, b_ = segs[nxt]
+            loop.append(b_ if key(a_) == key(cur) else a_)
+            if key(loop[-1]) == key(loop[0]):
+                break
+        loops.append(loop)
+    if not loops:
+        return []
+    # one path: largest loop first, others joined by retracing to the nearest point
+    loops.sort(key=len, reverse=True)
+    path = list(loops[0])
+    for lp in loops[1:]:
+        best = min(range(len(path)), key=lambda i: (path[i][0] - lp[0][0]) ** 2 + (path[i][1] - lp[0][1]) ** 2 + (path[i][2] - lp[0][2]) ** 2)
+        back = list(reversed(path[:best + 1]))
+        path = path[:best + 1] + lp + [lp[0]] + list(reversed(lp))[1:] + [path[best]] 
+    return [pr(p)[0] for p in path]
 
 
 def _build_flat(at, pr, view: View, normal: Vec3) -> ArrowScene:
@@ -283,9 +552,8 @@ def _build_tube(at, pr, view: View, a: Vec3, b: Vec3, c: Vec3) -> ArrowScene:
             continue
         projected = [pr(q) for q in poly]
         diffuse = max(0.0, _dot(normal, light))
-        spec = max(0.0, _dot(normal, half)) ** 24
         faces.append(Face([p_[0] for p_ in projected], sum(p_[2] for p_ in projected) / len(projected),
-                          min(1.0, 0.28 + 0.72 * diffuse), edge=False, gloss=min(0.6, 0.6 * spec)))
+                          min(1.0, 0.72 + 0.28 * diffuse), edge=False, gloss=0.0))
     faces.sort(key=lambda f: -f.depth)
 
     # A silhouette for line-only renderers: the shaft's sides, the head's rim and tip, offset across the arrow as the viewer sees it.
@@ -296,8 +564,8 @@ def _build_tube(at, pr, view: View, a: Vec3, b: Vec3, c: Vec3) -> ArrowScene:
 
     def edge_pt(s_: float, r: float):
         return pr(tuple(s_ * a[k] + r * w[k] for k in range(3)))[0]
-    outline = [edge_pt(-0.5, TUBE_RADIUS), edge_pt(CONE_START, TUBE_RADIUS), edge_pt(CONE_START, CONE_RADIUS), pr(tip3)[0],
-               edge_pt(CONE_START, -CONE_RADIUS), edge_pt(CONE_START, -TUBE_RADIUS), edge_pt(-0.5, -TUBE_RADIUS)]
+    hull = _hull([pr(q)[0] for poly, _normal in polys for q in poly])
+    outline = hull + [hull[0]] if hull else []
     outline.append(outline[0])
     return ArrowScene(shaft=[], shaft_width=1.0, faces=faces, tip=pr(tip3)[0], edges=[outline], outline=outline)
 

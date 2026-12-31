@@ -1,23 +1,18 @@
 <#
 .SYNOPSIS
-    Installs, uninstalls or checks Flight Vector: the d3d11_flightvector.dll that ED-UP chains to, and the EDMC plugin.
+    Installs, uninstalls or checks Flight Vector for EDUP:Next: the game part (a d3d11.dll) and the EDMC plugin.
 
 .DESCRIPTION
     Install:
       1. Finds your Elite Dangerous game folder (Steam, Epic or Frontier launcher), or uses -GameDir.
-      2. Checks ED-UP is installed there and finds its settings file (edup.ini: first the per-user copy under
-         %LOCALAPPDATA%\EDUP\<game folder>-<store>\, then the one in the game folder: the order ED-UP reads them in).
-      3. Copies d3d11_flightvector.dll and flight_vector.ini into the game folder. flight_vector.ini's next_dll is set to
-         whatever ED-UP chained to before (EDHM's d3d11_edhm.dll, for example), so that keeps working.
-      4. Sets ED-UP's [advanced] real_dll = d3d11_flightvector.dll, in the file the current value comes from.
-      5. Copies the "Flight Vector" plugin folder into EDMC's plugins folder (your saved plugin settings are kept).
-    Every file it changes is backed up first (name.pre-flightvector-<what>-<time>.bak), and what it changed is recorded in
-    flight_vector_install.json in the game folder, which Uninstall uses to put everything back.
+      2. Checks EDUP:Next is installed there (XINPUT9_1_0.dll and the edup-next-dxil folder).
+      3. Copies Flight Vector's d3d11.dll and flight_vector.ini into the game folder. A d3d11.dll that is not Flight Vector's is
+         only replaced if you agree; it is renamed, not deleted, and Uninstall puts it back.
+      4. Copies the "Flight Vector" plugin folder into EDMC's plugins folder (your saved plugin settings are kept).
+    What it did is recorded in flight_vector_next_install.json in the game folder, which Uninstall uses. No EDUP:Next or ED-UP
+    file or setting is changed.
 
-    Uninstall puts ED-UP's real_dll back to its old value, removes the DLL, flight_vector.ini and the record from the game
-    folder, and removes the plugin folder from EDMC. Logs in <game folder>\flight_vector_logs are left for you to delete.
-
-    Status reports what is installed and where ED-UP's chain points. It changes nothing.
+    For ED-UP (the DirectX 11 version), use the normal Flight Vector release instead.
 
 .EXAMPLE
     .\Install-FlightVector.ps1 -Action Install
@@ -46,11 +41,11 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version 2
 
-$Version   = "0.1.7"
+$Version   = "0.2.0"
 $GameExe   = "EliteDangerous64.exe"
-$DllName   = "d3d11_flightvector.dll"
+$DllName   = "d3d11.dll"
 $OurIni    = "flight_vector.ini"
-$Record    = "flight_vector_install.json"
+$Record    = "flight_vector_next_install.json"   # not the DirectX 11 version's record: the two are kept apart
 $PluginDirName = "Flight Vector"
 
 # Like Join-Path, but never checks that the drive exists (a Steam library on a drive that is gone must not stop the install).
@@ -82,18 +77,6 @@ function Read-Ini([string]$path) {
     return @{ Text = $text; Bom = $bom }
 }
 
-function Write-Ini([string]$path, [string]$text, [bool]$bom, [string]$tag) {
-    $backup = "{0}.pre-flightvector-{1}-{2}.bak" -f $path, $tag, (Get-Date -Format "yyyyMMdd-HHmmss")
-    Copy-Item -LiteralPath $path -Destination $backup -Force
-    $enc = New-Object System.Text.UTF8Encoding($false)
-    [byte[]]$body = $enc.GetBytes($text)
-    if ($bom) { [byte[]]$body = [byte[]](0xEF, 0xBB, 0xBF) + $body }
-    [System.IO.File]::WriteAllBytes($path, $body)
-    $back = [System.IO.File]::ReadAllBytes($path)
-    if ($back.Length -ne $body.Length) { Fail "$path did not read back as written; the original is in $backup" }
-    return $backup
-}
-
 function Get-IniKey([string]$text, [string]$section, [string]$key) {
     $sec = $null
     foreach ($line in ($text -split "\r?\n")) {
@@ -103,36 +86,6 @@ function Get-IniKey([string]$text, [string]$section, [string]$key) {
         }
     }
     return ""
-}
-
-function Set-IniKey([string]$text, [string]$section, [string]$key, [string]$value) {
-    # key = value in [section]; an empty value is written as "key =" (ED-UP reads that as unset). Returns the new text.
-    $nl = "`n"
-    if ($text.Contains("`r`n")) { $nl = "`r`n" }
-    $lines = New-Object System.Collections.Generic.List[string]
-    $lines.AddRange([string[]]($text -split [regex]::Escape($nl)))
-    $newLine = ("{0} = {1}" -f $key, $value).TrimEnd()
-    $sec = $null
-    $header = -1
-    for ($i = 0; $i -lt $lines.Count; $i++) {
-        $line = $lines[$i]
-        if ($line -match '^\s*\[([^\]]+)\]\s*$') {
-            $sec = $Matches[1].Trim().ToLower()
-            if ($sec -eq $section -and $header -lt 0) { $header = $i }
-            continue
-        }
-        if ($sec -eq $section -and $line -match ('^\s*' + [regex]::Escape($key) + '\s*=')) {
-            $lines[$i] = $newLine
-            return ($lines -join $nl)
-        }
-    }
-    if ($header -ge 0) {
-        $lines.Insert($header + 1, $newLine)
-        return ($lines -join $nl)
-    }
-    $tail = ""
-    if ($text.Length -gt 0 -and -not $text.EndsWith($nl)) { $tail = $nl }
-    return $text + $tail + $nl + "[$section]" + $nl + $newLine + $nl
 }
 
 # ---- finding things ---------------------------------------------------------------------------------------------------
@@ -185,45 +138,16 @@ function Find-GameDirs {
     return $found | Select-Object -Unique
 }
 
-function Get-StoreSlug([string]$game) {
-    # ED-UP's per-user settings folder is <game folder name>-<store>, the store as ED-UP's installer names it.
-    $parts = ($game.ToLower() -split '[\\/]') | Where-Object { $_ }
-    if ($parts -contains "steamapps") { return "steam" }
-    foreach ($p in $parts) { if ($p.StartsWith("epic")) { return "epic" } }
-    foreach ($p in $parts) { if (@("frontier_developments", "frontier", "edlaunch") -contains $p) { return "frontier-launcher" } }
-    return "folder-you-chose"
+function Test-EdupNext([string]$game) {
+    return (Test-Path -LiteralPath (PathJoin $game "XINPUT9_1_0.dll")) -and (Test-Path -LiteralPath (PathJoin $game "edup-next-dxil"))
 }
 
-function Find-EdupSettings([string]$game, [string]$name) {
-    # The file ED-UP reads first: the per-user copy, then the game folder's. Each must exist and not be empty.
-    $candidates = @()
-    if ($env:LOCALAPPDATA) {
-        $leaf = Split-Path -Leaf $game
-        $edupRoot = PathJoin $env:LOCALAPPDATA "EDUP"
-        $candidates += (PathJoin $edupRoot ("{0}-{1}\{2}" -f $leaf, (Get-StoreSlug $game), $name))
-        # If the store guess is wrong, a single per-user folder for this game folder name is still this game's.
-        if (Test-Path -LiteralPath $edupRoot) {
-            $others = @(Get-ChildItem -LiteralPath $edupRoot -Directory -Filter "$leaf-*" -ErrorAction SilentlyContinue)
-            if ($others.Count -eq 1) { $candidates += (PathJoin $others[0].FullName $name) }
-        }
-    }
-    $candidates += (PathJoin $game $name)
-    foreach ($c in $candidates) {
-        if ((Test-Path -LiteralPath $c) -and (Get-Item -LiteralPath $c).Length -gt 0) { return $c }
-    }
-    return $null
-}
-
-function Get-ChainState([string]$game) {
-    $flat = Find-EdupSettings $game "edup-flat.ini"
-    $shared = Find-EdupSettings $game "edup.ini"
-    $flatValue = ""
-    $sharedValue = ""
-    if ($flat) { $flatValue = Get-IniKey (Read-Ini $flat).Text "advanced" "real_dll" }
-    if ($shared) { $sharedValue = Get-IniKey (Read-Ini $shared).Text "advanced" "real_dll" }
-    # ED-UP's flat profile uses edup-flat.ini's real_dll when it names one, else edup.ini's.
-    if ($flatValue) { return @{ Flat = $flat; Shared = $shared; Value = $flatValue; Source = $flat } }
-    return @{ Flat = $flat; Shared = $shared; Value = $sharedValue; Source = $shared }
+function Test-OurDll([string]$path) {
+    # Is this d3d11.dll one of Flight Vector's? By the line it writes at the top of its log (every version has it).
+    if (-not (Test-Path -LiteralPath $path)) { return $false }
+    if ((Get-Item -LiteralPath $path).Length -gt 4MB) { return $false }
+    $text = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($path))
+    return $text.Contains("Flight Vector %s started in")
 }
 
 function Test-GameRunning {
@@ -250,8 +174,8 @@ function Resolve-GameDir {
         if (-not $typed -or -not (Test-Path -LiteralPath (PathJoin $typed $GameExe))) { Fail "That folder does not hold $GameExe." }
         return $typed
     }
-    # Prefer the folders ED-UP is installed in.
-    $withEdup = @($found | Where-Object { Test-Path -LiteralPath (PathJoin $_ "d3d11.dll") })
+    # Prefer the folders EDUP:Next is installed in.
+    $withEdup = @($found | Where-Object { Test-EdupNext $_ })
     $list = $found
     if ($withEdup.Count -gt 0) { $list = $withEdup }
     if ($list.Count -eq 1) { return $list[0] }
@@ -285,8 +209,7 @@ function ConvertTo-Hash($obj) {
 }
 
 function Load-Record([string]$game) {
-    # The install record as an ordered hashtable (keys: version, settings_file, previous_value, settings_backup, installed,
-    # and edup_exporter_keys = @{ file; values = @{ key = old value } } when that was changed), or $null.
+    # The install record as an ordered hashtable (keys: version, moved_dll, previous_ini, installed), or $null.
     $path = PathJoin $game $Record
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     return (ConvertTo-Hash (Get-Content -LiteralPath $path -Raw | ConvertFrom-Json))
@@ -297,119 +220,55 @@ function Get-Key($hash, [string]$key) {
     return $null
 }
 
-function Write-OurIni([string]$path, [string]$nextDll) {
-    $text = @"
-; Flight Vector settings (written by the installer). The DLL reads this when the game starts.
-
-[chain]
-; The d3d11 DLL Flight Vector passes the game's Direct3D calls on to: what ED-UP chained to before
-; (EDHM's d3d11_edhm.dll, for example). Empty = Windows' own d3d11.dll.
-next_dll = $nextDll
-
-[publish]
-; 1: send the flight data to the EDMC plugin. 0: log only.
-enabled = 1
-
-[probe]
-; How far from your eye (metres) the ship's own parts are looked for.
-max_distance = 40
-; 1: also write a per-frame trace (flight_vector_logs\fv_trace_*.csv) for troubleshooting. Large; leave 0 normally.
-trace = 0
-"@
-    $text = $text -replace "`r?`n", "`r`n"
-    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
-}
-
 # ---- actions ----------------------------------------------------------------------------------------------------------
 
 function Install-Dll([string]$game) {
     $src = PathJoin $FilesGame $DllName
-    if (-not (Test-Path -LiteralPath $src)) { Fail "The release is missing files\game\$DllName. Download the release zip again." }
-    if (-not (Test-Path -LiteralPath (PathJoin $game "d3d11.dll"))) {
-        Fail ("ED-UP does not look installed in`n  $game`n(no d3d11.dll there). Install ED-UP first, start the game once with it, " +
-              "then run this again. See the README's Requirements.")
+    $srcIni = PathJoin $FilesGame $OurIni
+    foreach ($f in @($src, $srcIni)) { if (-not (Test-Path -LiteralPath $f)) { Fail "The release is missing $f. Download the release zip again." } }
+    if (-not (Test-EdupNext $game)) {
+        Fail ("EDUP:Next does not look installed in`n  $game`n(XINPUT9_1_0.dll and the edup-next-dxil folder are not both there). Install EDUP:Next " +
+              "first, then run this again. If you use ED-UP, the DirectX 11 version, get the normal Flight Vector release instead.")
     }
-    $state = Get-ChainState $game
-    if (-not $state.Shared -and -not $state.Flat) {
-        Fail ("ED-UP's settings file (edup.ini) was not found, neither under %LOCALAPPDATA%\EDUP nor in the game folder. " +
-              "Start the game once with ED-UP so it writes its settings, then run this again.")
+    Say "EDUP:Next:          found"
+    if (Test-Path -LiteralPath (PathJoin $game "edup-next.disable")) {
+        Warn "Note: edup-next.disable is in the game folder, so EDUP:Next is switched off. Flight Vector for EDUP:Next needs it on."
     }
-    Say ("ED-UP settings:     {0}" -f $state.Shared)
-    if ($state.Flat) { Say ("ED-UP flat settings: {0}" -f $state.Flat) }
-    $shown = $state.Value
-    if (-not $shown) { $shown = "(empty: Windows' own d3d11.dll)" }
-    Say ("ED-UP chains to:    {0}" -f $shown)
-
-    $already = $state.Value -and ($state.Value.ToLower() -eq $DllName)
-    $rec = Load-Record $game
-    $nextDll = ""
-    if ($already) {
-        if (Get-Key $rec "previous_value") { $nextDll = [string](Get-Key $rec "previous_value") }
-        elseif (Test-Path -LiteralPath (PathJoin $game $OurIni)) {
-            $nextDll = Get-IniKey (Read-Ini (PathJoin $game $OurIni)).Text "chain" "next_dll"
-        }
-    } elseif ($state.Value -and $state.Value.ToLower() -ne "none") {
-        $nextDll = $state.Value
-    }
-    $target = $state.Source
-    if (-not $target) { $target = $state.Shared }
-    if (-not $target) { $target = $state.Flat }
-    if ($state.Value -and $state.Value.ToLower() -eq "none") {
-        Warn "Note: real_dll is 'none' (ED-UP's chain switched off). Flight Vector will replace that and pass calls straight to Windows' d3d11.dll."
-    }
-
-    $nextShown = $nextDll
-    if (-not $nextShown) { $nextShown = "(empty: Windows' own d3d11.dll)" }
-    Say ""
-    Say "Will copy  $DllName  ->  $game"
-    Say "Will write $OurIni with next_dll = $nextShown"
-    if (-not $already) { Say "Will set   [advanced] real_dll = $DllName  in  $target" }
-    else { Say "ED-UP already chains to Flight Vector: the DLL is refreshed, ED-UP's settings are left as they are." }
-    if ($DryRun) { return }
-
     $dst = PathJoin $game $DllName
-    if (Test-Path -LiteralPath $dst) { Copy-Item -LiteralPath $dst -Destination ("{0}.pre-{1}.bak" -f $dst, (Get-Date -Format "yyyyMMdd-HHmmss")) -Force }
-    Copy-Item -LiteralPath $src -Destination $dst -Force
-    try { Unblock-File -LiteralPath $dst } catch { }
     $iniPath = PathJoin $game $OurIni
-    if (Test-Path -LiteralPath $iniPath) { Copy-Item -LiteralPath $iniPath -Destination ("{0}.pre-{1}.bak" -f $iniPath, (Get-Date -Format "yyyyMMdd-HHmmss")) -Force }
-    Write-OurIni $iniPath $nextDll
+    $rec = Load-Record $game
+    $foreign = (Test-Path -LiteralPath $dst) -and -not (Test-OurDll $dst)
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    $moved = "$DllName.pre-flightvector-$stamp.bak"
 
-    if (-not $already) {
-        $ini = Read-Ini $target
-        $backup = Write-Ini $target (Set-IniKey $ini.Text "advanced" "real_dll" $DllName) $ini.Bom "install"
-        $rec = [ordered]@{
-            version         = $Version
-            settings_file   = $target
-            previous_value  = $state.Value
-            settings_backup = $backup
-            installed       = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
-        }
-    } elseif (-not $rec) {
-        $rec = [ordered]@{ version = $Version; settings_file = $target; previous_value = $nextDll; settings_backup = "";
-                           installed = (Get-Date -Format "yyyy-MM-dd HH:mm:ss") }
+    Say ""
+    if ($foreign) {
+        Warn "The game folder has a d3d11.dll that is not Flight Vector's (ED-UP, ReShade, EDHM or 3Dmigoto, for example)."
+        Warn "Flight Vector for EDUP:Next has to take that name. EDUP:Next's README also asks for ED-UP and other d3d11.dll mods to be uninstalled."
+        Say  "Will rename the old one to $moved (Uninstall puts it back)"
+    }
+    Say "Will copy  $DllName and $OurIni  ->  $game"
+    if ($DryRun) { return }
+    if ($foreign) {
+        if (-not (Ask "Rename the old d3d11.dll and go on?")) { Fail "Stopped. Nothing was changed." }
+        Rename-Item -LiteralPath $dst -NewName $moved
     }
 
-    # Builds of ED-UP with their own Flight Vector exporter (diag.inertial_vector_telemetry): two writers would fight, so that one
-    # is switched off while this DLL is installed, and put back by Uninstall.
-    if ($state.Flat) {
-        $f = Read-Ini $state.Flat
-        $before = [ordered]@{}
-        $anyOn = $false
-        foreach ($k in @("inertial_vector_telemetry", "inertial_vector_probe")) {
-            $v = Get-IniKey $f.Text "diag" $k
-            $before[$k] = $v
-            if ($v.ToLower() -eq "on") { $anyOn = $true }
-        }
-        if ($anyOn) {
-            $newText = $f.Text
-            foreach ($k in @($before.Keys)) { if ($before[$k]) { $newText = Set-IniKey $newText "diag" $k "off" } }
-            [void](Write-Ini $state.Flat $newText $f.Bom "edup-exporter-off")
-            $rec["edup_exporter_keys"] = [ordered]@{ file = $state.Flat; values = $before }
-            Say "Switched off this ED-UP build's own Flight Vector exporter (Uninstall turns it back on)."
-        }
+    # The first install remembers what was there; an update keeps that memory.
+    if (-not $rec) { $rec = [ordered]@{ version = $Version; moved_dll = ""; previous_ini = ""; installed = "" } }
+    if ($foreign) { $rec["moved_dll"] = $moved }
+    $rec["version"] = $Version
+    $rec["installed"] = (Get-Date -Format "yyyy-MM-dd HH:mm:ss")
+    if ((Test-Path -LiteralPath $iniPath) -and -not (Test-Path -LiteralPath (PathJoin $game $Record))) {
+        $oldIni = "$OurIni.pre-flightvector-$stamp.bak"
+        Copy-Item -LiteralPath $iniPath -Destination (PathJoin $game $oldIni)
+        $rec["previous_ini"] = $oldIni
     }
-    if ($rec) { Save-Record $game $rec }
+    Save-Record $game $rec          # before the files, so Uninstall can always undo what was moved
+    Copy-Item -LiteralPath $src -Destination $dst -Force
+    Copy-Item -LiteralPath $srcIni -Destination $iniPath -Force
+    foreach ($f in @($dst, $iniPath)) { try { Unblock-File -LiteralPath $f } catch { } }
+    if ((Get-FileHash -LiteralPath $dst).Hash -ne (Get-FileHash -LiteralPath $src).Hash) { Fail "$dst did not copy correctly. Run this again." }
     Good "Game part installed."
 }
 
@@ -440,44 +299,24 @@ function Install-Plugin {
 function Uninstall-Dll([string]$game) {
     $rec = Load-Record $game
     $dll = PathJoin $game $DllName
-    if (-not $rec) {
-        if (Test-Path -LiteralPath $dll) {
-            Warn "No install record in $game. If ED-UP's real_dll names $DllName, set it back by hand (see the README) before removing the DLL."
-        } else { Say "Flight Vector's DLL is not installed in $game." }
-        return
-    }
-    $target = [string](Get-Key $rec "settings_file")
-    $previous = [string](Get-Key $rec "previous_value")
-    $shown = $previous
-    if (-not $shown) { $shown = "(empty)" }
-    Say "Will set [advanced] real_dll back to $shown in $target"
-    Say "Will remove $DllName, $OurIni and $Record from $game"
+    $ours = Test-OurDll $dll
+    if (-not $rec -and -not $ours) { Say "Flight Vector for EDUP:Next is not installed in $game."; return }
+    $moved = [string](Get-Key $rec "moved_dll")
+    $oldIni = [string](Get-Key $rec "previous_ini")
+    if ($ours) { Say "Will remove $DllName, $OurIni and $Record from $game" }
+    else { Warn "$DllName in the game folder is not Flight Vector's: it is left alone. Only $OurIni and $Record will be removed." }
+    if ($moved) { Say "Will put back the d3d11.dll that was there before ($moved)" }
     if ($DryRun) { return }
-    if (Test-Path -LiteralPath $target) {
-        $ini = Read-Ini $target
-        $current = Get-IniKey $ini.Text "advanced" "real_dll"
-        if ($current.ToLower() -eq $DllName) {
-            [void](Write-Ini $target (Set-IniKey $ini.Text "advanced" "real_dll" $previous) $ini.Bom "uninstall")
-        } else {
-            Warn "real_dll in $target is now '$current', not Flight Vector: left as it is."
-        }
-    } else { Warn "$target is gone; nothing to put back there." }
-    $keys = Get-Key $rec "edup_exporter_keys"
-    if ($keys) {
-        $file = [string](Get-Key $keys "file")
-        $values = Get-Key $keys "values"
-        if ($file -and $values -and (Test-Path -LiteralPath $file)) {
-            $f = Read-Ini $file
-            $text = $f.Text
-            foreach ($k in @($values.Keys)) { if ($values[$k]) { $text = Set-IniKey $text "diag" $k ([string]$values[$k]) } }
-            [void](Write-Ini $file $text $f.Bom "uninstall")
-            Say "Turned this ED-UP build's own exporter keys back to what they were."
-        }
-    }
-    foreach ($name in @($DllName, $OurIni, $Record)) {
+    if ($ours) { Remove-Item -LiteralPath $dll -Force }
+    foreach ($name in @($OurIni, $Record)) {
         $p = PathJoin $game $name
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
     }
+    if ($moved -and (Test-Path -LiteralPath (PathJoin $game $moved))) {
+        if (Test-Path -LiteralPath $dll) { Warn "There is a d3d11.dll in the way, so the old one stays as $moved." }
+        else { Rename-Item -LiteralPath (PathJoin $game $moved) -NewName $DllName }
+    }
+    if ($oldIni -and (Test-Path -LiteralPath (PathJoin $game $oldIni))) { Rename-Item -LiteralPath (PathJoin $game $oldIni) -NewName $OurIni }
     Good "Game part removed. (Logs are left in $game\flight_vector_logs.)"
 }
 
@@ -501,18 +340,10 @@ function Show-Status {
     foreach ($g in $dirs) {
         Say ""
         Say "Game folder:  $g"
-        Say ("  ED-UP (d3d11.dll): {0}" -f $(if (Test-Path -LiteralPath (PathJoin $g "d3d11.dll")) { "present" } else { "not found" }))
-        Say ("  Flight Vector DLL: {0}" -f $(if (Test-Path -LiteralPath (PathJoin $g $DllName)) { "present" } else { "not installed" }))
-        $state = Get-ChainState $g
-        if ($state.Shared -or $state.Flat) {
-            $v = $state.Value; if (-not $v) { $v = "(empty)" }
-            Say "  ED-UP real_dll:    $v  (from $($state.Source))"
-        } else { Say "  ED-UP settings:    not found" }
-        $ourIni = PathJoin $g $OurIni
-        if (Test-Path -LiteralPath $ourIni) {
-            $n = Get-IniKey (Read-Ini $ourIni).Text "chain" "next_dll"; if (-not $n) { $n = "(empty: Windows' d3d11.dll)" }
-            Say "  Flight Vector passes on to: $n"
-        }
+        Say ("  EDUP:Next:         {0}" -f $(if (Test-EdupNext $g) { "present" } else { "not found" }))
+        if (Test-Path -LiteralPath (PathJoin $g "edup-next.disable")) { Say "                     switched off (edup-next.disable is there)" }
+        $dll = PathJoin $g $DllName
+        Say ("  Flight Vector:     {0}" -f $(if (Test-OurDll $dll) { "installed as d3d11.dll" } elseif (Test-Path -LiteralPath $dll) { "not installed (d3d11.dll is another mod's)" } else { "not installed" }))
         $logs = PathJoin $g "flight_vector_logs"
         if (Test-Path -LiteralPath $logs) {
             $last = Get-ChildItem -LiteralPath $logs -Filter "fv_2*.log" | Sort-Object Name | Select-Object -Last 1
@@ -523,7 +354,7 @@ function Show-Status {
 
 # ---- main -------------------------------------------------------------------------------------------------------------
 
-Say "Flight Vector $Version  ($Action$(if ($DryRun) { ', dry run: nothing will be changed' }))"
+Say "Flight Vector for EDUP:Next $Version  ($Action$(if ($DryRun) { ', dry run: nothing will be changed' }))"
 Say ""
 if ($Action -eq "Status") { Show-Status; exit 0 }
 

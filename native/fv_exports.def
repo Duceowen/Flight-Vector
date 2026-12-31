@@ -2,3 +2,6 @@ LIBRARY d3d11_flightvector
 EXPORTS
     D3D11CreateDevice = FV_D3D11CreateDevice
     D3D11CreateDeviceAndSwapChain = FV_D3D11CreateDeviceAndSwapChain
+    D3D11On12CreateDevice = FV_D3D11On12CreateDevice
+    CreateDirect3D11DeviceFromDXGIDevice = FV_DeviceFromDXGI
+    CreateDirect3D11SurfaceFromDXGISurface = FV_SurfaceFromDXGI

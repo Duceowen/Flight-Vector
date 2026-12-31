@@ -112,14 +112,24 @@ class FlightState:
 # How long a speed under the user's threshold has to last before the indicator hides, when it was just clearly moving.
 # One bad sample (and the ~0.3 s dips in the 2026-12-13 flight) must not blank it; a real stop still hides.
 SLOW_HIDE_GRACE_S = 0.4
+FAST_SLOW_HIDE_GRACE_S = 0.8
+DEADZONE_HYSTERESIS = 0.6
 
 
-def dip_hides(below_for: float, was_clearly_moving: bool, grace: float = SLOW_HIDE_GRACE_S) -> bool:
+def is_below_deadzone(speed: float, deadzone: float, was_shown: bool) -> bool:
+    """Deadzone with hysteresis: once shown, only treat speed as below deadzone under 0.6 * deadzone."""
+    threshold = deadzone * DEADZONE_HYSTERESIS if was_shown else deadzone
+    return speed < threshold
+
+
+def dip_hides(below_for: float, was_clearly_moving: bool, grace: float = SLOW_HIDE_GRACE_S,
+              previous_speed: float | None = None) -> bool:
     """True when a speed under the threshold should hide the indicator.
 
-    A ship that was just clearly above the threshold gets `grace` seconds, so a single bad sample does not blank it.
-    Already slow, or never shown this flight: hide at once.
+    A ship that was just clearly above the threshold gets `grace` seconds (0.8 s when previous speed > 15 m/s),
+    so a brief spin dip or bad sample does not blank it. Already slow, or never shown this flight: hide at once.
     """
     if was_clearly_moving:
-        return below_for >= grace
+        effective_grace = FAST_SLOW_HIDE_GRACE_S if (previous_speed is not None and previous_speed > 15.0) else grace
+        return below_for >= effective_grace
     return True

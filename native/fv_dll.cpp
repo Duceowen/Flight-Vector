@@ -23,6 +23,8 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d12.h>
+#include <smmintrin.h>
 
 #include <algorithm>
 #include <atomic>
@@ -75,7 +77,7 @@ void logLine(const char* fmt, ...) {
 }
 
 #ifndef FV_VERSION
-#define FV_VERSION "0.1.7"
+#define FV_VERSION "0.2.0"
 #endif
 
 // Keep the newest `keep` files matching pattern in dir (by name: they start with a timestamp), delete the rest.
@@ -135,6 +137,7 @@ double nowSeconds() {
 
 struct Config {
     std::wstring nextDll;
+    std::wstring mapping;             // [publish] mapping: another name for the shared frame (tests)
     bool publish = true;              // [publish] enabled: write the EIV1 frame the EDMC plugin reads
     bool useCentre = false;           // [probe] use_turning_centre: 1 = velocity from the fitted centre (experimental); 0 = the eye's own motion
     double scanSeconds = 2.0;
@@ -183,8 +186,14 @@ void readConfig() {
     wchar_t v[MAX_PATH] = {};
     GetPrivateProfileStringW(L"chain", L"next_dll", L"", v, MAX_PATH, ini.c_str());
     g_cfg.nextDll = v;
+    GetPrivateProfileStringW(L"publish", L"mapping", L"Local\\ED_InertialVector_SHM", v, MAX_PATH, ini.c_str());
+    g_cfg.mapping = v;
     g_cfg.publish = GetPrivateProfileIntW(L"publish", L"enabled", 1, ini.c_str()) != 0;
-    g_cfg.useCentre = GetPrivateProfileIntW(L"probe", L"use_turning_centre", 0, ini.c_str()) != 0;
+#ifdef FV_STANDALONE_PAYLOAD
+    g_cfg.useCentre = GetPrivateProfileIntW(L"probe", L"use_turning_centre", 1, ini.c_str()) != 0;
+#else
+    g_cfg.useCentre = GetPrivateProfileIntW(L"probe", L"use_turning_centre", 1, ini.c_str()) != 0;
+#endif
     GetPrivateProfileStringW(L"probe", L"scan_seconds", L"2", v, MAX_PATH, ini.c_str());
     g_cfg.scanSeconds = _wtof(v) > 0.2 ? _wtof(v) : 2.0;
     GetPrivateProfileStringW(L"probe", L"max_distance", L"40", v, MAX_PATH, ini.c_str());
@@ -437,9 +446,12 @@ float g_mainNear = 0;
 double g_mainNearAt = 0, g_lastPubAt = 0;
 float g_lastPubEye[3] = {0, 0, 0};
 fv::EyeTrack g_eyeTrack;
+fv::TravelViews g_views;
+double g_widestKeep = 2.0;             // seconds the widest view shape seen rules out narrower ones (the D3D12 reader sets it shorter)
 fv::OrientLock g_orientLock;
 uint64_t g_otherNear = 0, g_sameFrame = 0;
 uint64_t g_keepalives = 0;
+double g_longestSilence = 0;           // between two published camera frames, since the last report
 
 // The shared frame (Local\ED_InertialVector_SHM, 4 KB, the EDMC plugin's telemetry.py reads it).
 HANDLE g_mapping = nullptr;
@@ -451,11 +463,11 @@ bool g_mapTried = false;
 void openShared() {
     if (g_mapTried) return;
     g_mapTried = true;
-    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, L"Local\\ED_InertialVector_SHM");
+    g_mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, g_cfg.mapping.c_str());
     const bool existed = g_mapping && GetLastError() == ERROR_ALREADY_EXISTS;
     if (g_mapping) g_view = static_cast<fv::Frame*>(MapViewOfFile(g_mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(fv::Frame)));
     if (g_view) g_stable = existed ? (g_view->sequence + 2u) & ~1u : 0u;
-    logLine("publish: %s Local\\ED_InertialVector_SHM (%s)", g_view ? "writing to" : "COULD NOT open",
+    logLine("publish: %s %S (%s)", g_view ? "writing to" : "COULD NOT open", g_cfg.mapping.c_str(),
             existed ? "it existed already: if ED-UP's own exporter still publishes, turn its diag.inertial_vector_telemetry off" : "created");
 }
 
@@ -495,11 +507,25 @@ void noteRejected(double now) {
 double g_lastReport = 0;
 uint64_t g_scans = 0, g_scannedRecords = 0, g_faults = 0, g_sceneSamples = 0, g_sceneRejected = 0, g_dupes = 0;
 
+// This process's largest visible window: the game's, whatever its class or title.
+BOOL CALLBACK ownWindow(HWND w, LPARAM out) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(w, &pid);
+    RECT rc, best;
+    HWND& have = *reinterpret_cast<HWND*>(out);
+    if (pid != GetCurrentProcessId() || !IsWindowVisible(w) || !GetClientRect(w, &rc)) return TRUE;
+    if (!have || (GetClientRect(have, &best) && static_cast<int64_t>(rc.right) * rc.bottom > static_cast<int64_t>(best.right) * best.bottom)) have = w;
+    return TRUE;
+}
+
 void refreshAspect(double now) {
     if (now - g_aspectAt < 2.0) return;
     g_aspectAt = now;
     HWND w = FindWindowW(L"FrontierDevelopmentsAppWinClass", nullptr);
     if (!w) w = FindWindowW(nullptr, L"Elite - Dangerous (CLIENT)");
+    DWORD pid = 0;
+    if (w) GetWindowThreadProcessId(w, &pid);
+    if (pid != GetCurrentProcessId()) { w = nullptr; EnumWindows(ownWindow, reinterpret_cast<LPARAM>(&w)); }
     RECT rc;
     if (w && GetClientRect(w, &rc) && rc.right > 0 && rc.bottom > 0)
         g_wantAspect = static_cast<float>(rc.right) / static_cast<float>(rc.bottom);
@@ -528,13 +554,14 @@ void report(double now) {
     logLine("5s: velocity step-median read as stopped while the ship was moving: %llu frames (published from the position fit, so the "
             "indicator stayed up); held the last good velocity through a glitch: %llu frames",
             static_cast<unsigned long long>(g_collapseFrames), static_cast<unsigned long long>(g_velHold.held));
-    logLine("5s: camera reacquire: eye-switches=%llu orient-switches=%llu keepalive-frames=%llu (a keepalive repeats the last frame so a "
+    logLine("5s: camera reacquire: eye-switches=%llu origin-shifts=%llu longest-silence=%.0f ms orient-switches=%llu keepalive-frames=%llu (a keepalive repeats the last frame so a "
             "short gap does not look like a dead feed)",
-            static_cast<unsigned long long>(g_eyeTrack.switches), static_cast<unsigned long long>(g_orientLock.switches),
+            static_cast<unsigned long long>(g_eyeTrack.switches), static_cast<unsigned long long>(g_eyeTrack.shifts), g_longestSilence * 1000.0, static_cast<unsigned long long>(g_orientLock.switches),
             static_cast<unsigned long long>(g_keepalives));
     g_collapseFrames = 0;
     g_velHold.held = 0;
-    g_eyeTrack.switches = 0;
+    g_eyeTrack.switches = g_eyeTrack.shifts = 0;
+    g_longestSilence = 0;
     g_orientLock.switches = 0;
     g_keepalives = 0;
     for (auto& kv : g_stats) {
@@ -563,9 +590,10 @@ void report(double now) {
             static_cast<unsigned long long>(g_offset.picks[0]), static_cast<unsigned long long>(g_offset.picks[1]));
     logLine("  turning centre (logged, %s): %s eye-from-centre[ship]=(%.2f,%.2f,%.2f) m fits=%llu rejected=%llu", g_cfg.useCentre ? "applied" : "not applied", g_center.haveR ? "known" : "not yet",
             g_center.r[0], g_center.r[1], g_center.r[2], static_cast<unsigned long long>(g_center.fits), static_cast<unsigned long long>(g_center.rejected));
-    logLine("  centre fit reasons: few=%llu turn=%llu solve=%llu r=%llu", static_cast<unsigned long long>(g_center.rejectedFew),
+    logLine("  centre fit reasons: few=%llu turn=%llu solve=%llu r=%llu accel=%llu locked=%d trustworthy=%d", static_cast<unsigned long long>(g_center.rejectedFew),
             static_cast<unsigned long long>(g_center.rejectedTurn), static_cast<unsigned long long>(g_center.rejectedSolve),
-            static_cast<unsigned long long>(g_center.rejectedR));
+            static_cast<unsigned long long>(g_center.rejectedR), static_cast<unsigned long long>(g_center.rejectedAccel),
+            g_center.locked ? 1 : 0, g_center.trustworthy() ? 1 : 0);
     g_center.fits = g_center.rejected = g_center.rejectedFew = g_center.rejectedTurn = g_center.rejectedSolve = g_center.rejectedR = 0;
     {
         char text[400];
@@ -643,7 +671,7 @@ bool readSceneCamera(const uint8_t* base, size_t available, float aspect, fv::Ca
             static float widest = 0.0f;
             static double widestAt = 0.0;
             const double now = nowSeconds();
-            if (widest == 0.0f || now - widestAt > 2.0 || c.fy < widest * 0.98f) { widest = c.fy; widestAt = now; }
+            if (widest == 0.0f || now - widestAt > g_widestKeep || c.fy < widest * 0.98f) { widest = c.fy; widestAt = now; }
             else if (c.fy <= widest * 1.02f) widestAt = now;
             if (c.fy > widest * 1.1f) { ++g_fovUnknown; return false; }
         }
@@ -669,7 +697,7 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     const double now = nowSeconds();
     refreshAspect(now);
     fv::Camera c;
-    if (!readSceneCamera(base, available, g_wantAspect, c)) return;
+    if (!readSceneCamera(base, available, g_wantAspect, c)) { noteRejected(now); return; }
     // Axis mapping, re-read live from flight_vector.ini [probe] every 2 s, so which way is which can be settled without restarting.
     static int liveMap[4] = {-1, -1, -1, -1};
     static double mapAt = 0;
@@ -717,39 +745,28 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     // had latched, is taken after a few frames (fv::EyeTrack) instead of publishing nothing for a second.
     bool reanchor = false;
     {
-        const fv::EyeTrack::Result eye = g_eyeTrack.propose(c.eye, now);
+        const float* sailing = g_velHold.have && now - g_velHold.lastAt < 0.5 ? g_velHold.last : nullptr;
+        const fv::EyeTrack::Result eye = g_eyeTrack.propose(c.eye, now, sailing);
         if (eye == fv::EyeTrack::Reject) { ++g_otherNear; noteRejected(now); return; }
         reanchor = eye == fv::EyeTrack::Reanchor;
-        if (reanchor) g_orientLock.take(c.forward, c.up, now);
+        if (reanchor) { g_orientLock.take(c.forward, c.up, now); g_views.reset(); }
         else if (!g_orientLock.accept(c.forward, c.up, now)) { ++g_otherNear; noteRejected(now); return; }
     }
-    if (!reanchor && g_lastPubAt > 0 && now - g_lastPubAt < 1.0) {
-        // Of the views that share an orientation, keep the one that actually travels: the ship's camera moves with the ship, while the
-        // HUD and hologram cameras barely move. Flown 2026-12-10: with a near-static view the published speed was 0 at 210 m/s.
-        struct EyeView { float p[3]; double moved; double at; };
-        static EyeView views[4];
-        EyeView* hit = nullptr;
-        for (EyeView& k : views) if (k.at > 0 && fv::distance(c.eye, k.p) < 4.0f) { hit = &k; break; }
-        if (!hit) for (EyeView& k : views) if (k.at == 0 || now - k.at > 2.0) { hit = &k; std::memcpy(k.p, c.eye, sizeof(k.p)); k.moved = 0; break; }
-        if (hit) {
-            hit->moved = hit->moved * std::exp(-(now - hit->at) / 1.5) + fv::distance(c.eye, hit->p);
-            std::memcpy(hit->p, c.eye, sizeof(hit->p));
-            hit->at = now;
-        }
-        double bestMoved = 0;
-        for (const EyeView& k : views) if (k.at > 0 && now - k.at < 2.0 && k.moved > bestMoved) bestMoved = k.moved;
-        if (hit && bestMoved > 2.0 && hit->moved < bestMoved) {
-            ++g_otherNear;
-            noteRejected(now);
-            return;
-        }
-    }
+    if (g_eyeTrack.pending == fv::EyeTrack::Shift) g_views.shift(g_eyeTrack.shiftBy);
+    if (!g_views.keep(c.eye, now) && !reanchor && g_lastPubAt > 0 && now - g_lastPubAt < 1.0) { ++g_otherNear; noteRejected(now); return; }
+    const bool shifted = g_eyeTrack.pending == fv::EyeTrack::Shift;
     g_eyeTrack.commit();
+    if (shifted) {                                            // the same flight in new coordinates: everything measured goes with it
+        g_velocity.shift(g_eyeTrack.shiftBy);
+        for (int i = 0; i < 3; ++i) g_prevEyePos[i] += g_eyeTrack.shiftBy[i];
+        g_center.reset();
+    }
     float rows[6][4];
     fv::rowsFromCamera(c, rows);
     if (std::memcmp(rows, g_lastRows, sizeof(rows)) == 0) { ++g_dupes; return; }
     std::memcpy(g_lastRows, rows, sizeof(rows));
     std::memcpy(g_lastPubEye, c.eye, sizeof(c.eye));
+    if (g_lastPubAt > 0) g_longestSilence = std::max(g_longestSilence, now - g_lastPubAt);
     g_lastPubAt = now;
     g_cam = c;
     g_haveCam = true;
@@ -911,8 +928,20 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         // Speed from the position fit, direction from its last 0.15 s (fv::readVelocity). The old combination took the
         // median of the per-frame steps as the speed: while boosting or braking, most of those steps are near-zero repeats
         // of a jittering eye, the median collapses to 0, and the plugin's deadzone hides the indicator until the speed settles.
+        static bool havePrevRot = false;
+        static float prevRotF[3] = {0, 0, 1}, prevRotU[3] = {0, 1, 0};
+        static double prevRotAt = 0.0;
+        float camAngularRate = 0.0f;
+        if (havePrevRot && now > prevRotAt && now - prevRotAt < 0.25) {
+            const double dtRot = now - prevRotAt;
+            const double dAng = std::max(fv::angleDeg(c.forward, prevRotF), fv::angleDeg(c.up, prevRotU));
+            camAngularRate = static_cast<float>(dAng / dtRot);
+        }
+        for (int i = 0; i < 3; ++i) { prevRotF[i] = c.forward[i]; prevRotU[i] = c.up[i]; }
+        prevRotAt = now;
+        havePrevRot = true;
         float v[3], med[3];
-        bool haveVel = fv::readVelocity(g_velocity, v);
+        bool haveVel = fv::readVelocity(g_velocity, v, camAngularRate);
         if (haveVel && g_velocity.get(med)) {
             const float published = std::sqrt(fv::dot3(v, v)), median = std::sqrt(fv::dot3(med, med));
             if (median < 15.0f && published > 40.0f) ++g_collapseFrames;
@@ -1453,15 +1482,18 @@ void installSystemHooks() {
     logLine("hooks: %d set(s) of system d3d11 functions detoured (throwaway devices released)", g_variantsUsed);
 }
 
+#include "fv_d3d12.h"
+
 }  // namespace
 
 // ---- exports -------------------------------------------------------------------------------------------------------------------------
 
+#ifndef FV_STANDALONE_PAYLOAD
 extern "C" HRESULT WINAPI FV_D3D11CreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HMODULE software, UINT flags,
                                                const D3D_FEATURE_LEVEL* levels, UINT count, UINT sdk, ID3D11Device** device,
                                                D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context) {
     ensureInit();
-    installSystemHooks();
+    if (!g_nextRuns) installSystemHooks();   // with edup-next drawing, D3D11 draws nothing: there is nothing to watch
     if (!g_nextCreateDevice) return E_FAIL;
     return g_nextCreateDevice(adapter, type, software, flags, levels, count, sdk, device, level, context);
 }
@@ -1471,10 +1503,38 @@ extern "C" HRESULT WINAPI FV_D3D11CreateDeviceAndSwapChain(IDXGIAdapter* adapter
                                                            const DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** swap, ID3D11Device** device,
                                                            D3D_FEATURE_LEVEL* level, ID3D11DeviceContext** context) {
     ensureInit();
-    installSystemHooks();
+    if (!g_nextRuns) installSystemHooks();   // with edup-next drawing, D3D11 draws nothing: there is nothing to watch
     if (!g_nextCreateDeviceAndSwapChain) return E_FAIL;
     return g_nextCreateDeviceAndSwapChain(adapter, type, software, flags, levels, count, sdk, desc, swap, device, level, context);
 }
+
+// As the game's d3d11.dll this module answers to that name for every caller in the process, so the system's other public exports
+// (overlays and capture tools ask for the 11-on-12 one) are passed on too.
+static FARPROC systemD3D11(const char* name) {
+    wchar_t sys[MAX_PATH];
+    GetSystemDirectoryW(sys, MAX_PATH);
+    HMODULE m = LoadLibraryW((std::wstring(sys) + L"\\d3d11.dll").c_str());
+    return m ? GetProcAddress(m, name) : nullptr;
+}
+extern "C" HRESULT WINAPI FV_D3D11On12CreateDevice(IUnknown* a, UINT b, const D3D_FEATURE_LEVEL* c, UINT d, IUnknown* const* e, UINT f, UINT g,
+                                                   ID3D11Device** h, ID3D11DeviceContext** i, D3D_FEATURE_LEVEL* j) {
+    using Fn = HRESULT(WINAPI*)(IUnknown*, UINT, const D3D_FEATURE_LEVEL*, UINT, IUnknown* const*, UINT, UINT, ID3D11Device**,
+                                ID3D11DeviceContext**, D3D_FEATURE_LEVEL*);
+    static const Fn fn = reinterpret_cast<Fn>(systemD3D11("D3D11On12CreateDevice"));
+    return fn ? fn(a, b, c, d, e, f, g, h, i, j) : E_NOTIMPL;
+}
+extern "C" HRESULT WINAPI FV_DeviceFromDXGI(void* a, void** b) {
+    using Fn = HRESULT(WINAPI*)(void*, void**);
+    static const Fn fn = reinterpret_cast<Fn>(systemD3D11("CreateDirect3D11DeviceFromDXGIDevice"));
+    return fn ? fn(a, b) : E_NOTIMPL;
+}
+extern "C" HRESULT WINAPI FV_SurfaceFromDXGI(void* a, void** b) {
+    using Fn = HRESULT(WINAPI*)(void*, void**);
+    static const Fn fn = reinterpret_cast<Fn>(systemD3D11("CreateDirect3D11SurfaceFromDXGISurface"));
+    return fn ? fn(a, b) : E_NOTIMPL;
+}
+
+#endif  // !FV_STANDALONE_PAYLOAD
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
@@ -1485,6 +1545,14 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         std::wstring p(path);
         const size_t slash = p.find_last_of(L"\\/");
         g_dir = slash == std::wstring::npos ? L"." : p.substr(0, slash);
+        // edup-next makes its D3D11 device from the system DLL, so the exports above may never be called: start from here instead.
+        // (The thread runs once the loader is done; nothing is loaded or hooked inside DllMain.)
+        g_nextRuns = edupNextWillRun();
+#ifdef FV_STANDALONE_PAYLOAD
+        g_nextRuns = true;
+#endif
+        if (g_nextRuns)
+            if (HANDLE t = CreateThread(nullptr, 0, start12, nullptr, 0, nullptr)) CloseHandle(t);
     }
     return TRUE;
 }
