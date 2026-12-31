@@ -10,6 +10,7 @@ paint state at all.) Windows only; call everything from one thread, which must a
 from __future__ import annotations
 
 import ctypes
+import math
 import time
 from ctypes import wintypes
 from typing import Callable, Optional, Sequence, Tuple
@@ -335,31 +336,47 @@ class NativeArrowWindow:
 
 
     def _draw_chevron(self, scene: arrow_scene.ArrowScene, length: float, color: str) -> None:
-        """The Elite HUD chevron: a dark keyline, a light fill in the arrow's colour, the outline, and the inner echo line."""
+        """The Elite HUD chevron as a solid 3D dart: every face is first laid down dark and a little larger (a dark backing and
+        halo that follows the real outline, notches included), then the faces are filled opaque in the arrow's colour, shaded
+        with a high floor, and edged in the full colour. Every body pixel is fully opaque in the window; the only translucency
+        is the user's opacity, applied once when the window is presented, so the scene behind cannot show through and make it
+        pulse."""
         g = self._graphics
         r, gr, b = _rgb(color)
         gdiplus.GdipGraphicsClear(g, 0)
-        w = hud_style.hud_arrow_width(length)
-        outline = _points(scene.outline)
-        key = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(_argb(*KEYLINE, 230.0), w + 2.2, UNIT_PIXEL, ctypes.byref(key))
-        gdiplus.GdipSetPenLineJoin(key, LINE_JOIN_ROUND)
-        gdiplus.GdipDrawLines(g, key, outline, len(scene.outline))
-        gdiplus.GdipDeletePen(key)
+        w = max(2.5, hud_style.hud_arrow_width(length) + 0.5)
+        dark_pen = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(*KEYLINE, 255.0), 2.0 * w + 2.0, UNIT_PIXEL, ctypes.byref(dark_pen))
+        gdiplus.GdipSetPenLineJoin(dark_pen, LINE_JOIN_ROUND)
+        dark = ctypes.c_void_p()
+        gdiplus.GdipCreateSolidFill(_argb(*KEYLINE, 255.0), ctypes.byref(dark))
+        for face in scene.faces:
+            pts = _points(face.points)
+            gdiplus.GdipFillPolygon(g, dark, pts, len(face.points), FILL_MODE_ALTERNATE)
+            gdiplus.GdipDrawPolygon(g, dark_pen, pts, len(face.points))
+        gdiplus.GdipDeletePen(dark_pen)
+        gdiplus.GdipDeleteBrush(dark)
         brush = ctypes.c_void_p()
-        gdiplus.GdipCreateSolidFill(_argb(r, gr, b, 75.0), ctypes.byref(brush))
-        gdiplus.GdipFillPolygon(g, brush, outline, len(scene.outline), FILL_MODE_ALTERNATE)
+        gdiplus.GdipCreateSolidFill(_argb(r, gr, b, 255.0), ctypes.byref(brush))
+        seam = ctypes.c_void_p()
+        gdiplus.GdipCreatePen1(_argb(r, gr, b, 255.0), 1.2, UNIT_PIXEL, ctypes.byref(seam))
+        gdiplus.GdipSetPenLineJoin(seam, LINE_JOIN_ROUND)
+        for face in scene.faces:
+            k = 0.55 + 0.45 * face.shade
+            colour = _argb(r * k, gr * k, b * k, 255.0)
+            gdiplus.GdipSetSolidFillColor(brush, colour)
+            gdiplus.GdipSetPenColor(seam, colour)
+            pts = _points(face.points)
+            gdiplus.GdipFillPolygon(g, brush, pts, len(face.points), FILL_MODE_ALTERNATE)
+            gdiplus.GdipDrawPolygon(g, seam, pts, len(face.points))
+        gdiplus.GdipDeletePen(seam)
         gdiplus.GdipDeleteBrush(brush)
-        pen = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(_argb(r, gr, b, 255.0), w, UNIT_PIXEL, ctypes.byref(pen))
-        gdiplus.GdipSetPenLineJoin(pen, LINE_JOIN_ROUND)
-        gdiplus.GdipSetPenStartCap(pen, LINE_CAP_ROUND)
-        gdiplus.GdipSetPenEndCap(pen, LINE_CAP_ROUND)
-        gdiplus.GdipDrawLines(g, pen, outline, len(scene.outline))
-        gdiplus.GdipDeletePen(pen)
+        # A crisp rim in the full colour around every face edge that is on the outside is not separable cheaply; instead the
+        # full-colour edge is drawn on the wing and fin faces only where it reads: the echo line.
         if len(scene.echo) >= 2:
             thin = ctypes.c_void_p()
-            gdiplus.GdipCreatePen1(_argb(r, gr, b, 200.0), max(1.0, w * 0.6), UNIT_PIXEL, ctypes.byref(thin))
+            gdiplus.GdipCreatePen1(_argb(min(255, r + 70), min(255, gr + 70), min(255, b + 70), 255.0),
+                                   max(1.5, w * 0.7), UNIT_PIXEL, ctypes.byref(thin))
             gdiplus.GdipSetPenStartCap(thin, LINE_CAP_ROUND)
             gdiplus.GdipSetPenEndCap(thin, LINE_CAP_ROUND)
             gdiplus.GdipSetPenLineJoin(thin, LINE_JOIN_ROUND)
@@ -385,7 +402,9 @@ class NativeArrowWindow:
         """Hand the drawn canvas (size x size) to the window, centred at the screen point."""
         half = size / 2.0
         screen = user32.GetDC(None)
-        dst = POINT(int(centre_x - half), int(centre_y - half))
+        # Snap the window to whole pixels so the drawn marker never lands at a different sub-pixel offset from frame to
+        # frame: with int() the truncation also flipped differently either side of zero.
+        dst = POINT(int(math.floor(centre_x - half + 0.5)), int(math.floor(centre_y - half + 0.5)))
         sz = SIZE(size, size)
         src = POINT(0, 0)
         blend = BLENDFUNCTION(AC_SRC_OVER, 0, max(13, min(255, int(round(255.0 * opacity)))), AC_SRC_ALPHA)
@@ -478,7 +497,7 @@ class NativeMarkerWindow(NativeArrowWindow):
                 gdiplus.GdipDrawLine(g, pen, x0, y0, x1, y1)
 
         key = ctypes.c_void_p()
-        gdiplus.GdipCreatePen1(_argb(*KEYLINE, 230.0), w + 2.0, UNIT_PIXEL, ctypes.byref(key))
+        gdiplus.GdipCreatePen1(_argb(*KEYLINE, 255.0), w + 2.0, UNIT_PIXEL, ctypes.byref(key))
         gdiplus.GdipSetPenStartCap(key, LINE_CAP_ROUND)
         gdiplus.GdipSetPenEndCap(key, LINE_CAP_ROUND)
         stroke(key)
@@ -492,7 +511,7 @@ class NativeMarkerWindow(NativeArrowWindow):
         if geo["dot"] > 0:
             d = geo["dot"]
             brush = ctypes.c_void_p()
-            gdiplus.GdipCreateSolidFill(_argb(*KEYLINE, 230.0), ctypes.byref(brush))
+            gdiplus.GdipCreateSolidFill(_argb(*KEYLINE, 255.0), ctypes.byref(brush))
             gdiplus.GdipFillEllipse(g, brush, c - d - 1.0, c - d - 1.0, 2.0 * d + 2.0, 2.0 * d + 2.0)
             gdiplus.GdipSetSolidFillColor(brush, _argb(rgb[0], rgb[1], rgb[2], 255.0))
             gdiplus.GdipFillEllipse(g, brush, c - d, c - d, 2.0 * d, 2.0 * d)

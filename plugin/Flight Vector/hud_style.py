@@ -24,10 +24,14 @@ PRO_TICKS = (90.0, 180.0, 0.0)
 
 
 def hud_line_width(radius: float, thickness: float) -> float:
-    """The line width drawn for the HUD markers: the thickness setting, capped at 2 px at the reference size 39 and scaled with
-    the marker size (never below 1.5 px, never above 3 px)."""
-    cap = max(1.5, min(3.0, 2.0 * float(radius) / 39.0))
-    return max(1.0, min(float(thickness), cap))
+    """The line width drawn for the HUD markers: at least 3 px at the reference size 39, scaled with the marker size (never
+    below 2.5 px, never above 4.5 px). Thicker than the first HUD look (capped at 2 px): thin anti-aliased lines at the user's
+    0.3 opacity let the background through and seemed to pulse as the marker moved (2026-12-31). A thinner thickness setting
+    is still kept."""
+    want = max(2.5, min(4.5, 3.0 * float(radius) / 39.0))
+    if float(thickness) < want and float(thickness) < 3.0:
+        return max(1.0, float(thickness))
+    return want
 
 
 def hud_arrow_width(length: float) -> float:

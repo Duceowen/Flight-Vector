@@ -13,11 +13,11 @@ import modern_overlay as mo  # noqa: E402
 
 class LineWidthTests(unittest.TestCase):
     def test_thickness_is_capped_for_the_hud_markers(self):
-        self.assertEqual(hud_style.hud_line_width(39, 6), 2.0)      # the user's size 39, thickness 6
+        self.assertEqual(hud_style.hud_line_width(39, 6), 3.0)      # the user's size 39, thickness 6: at least 3 px
         self.assertEqual(hud_style.hud_line_width(39, 1), 1.0)      # a thinner setting is kept
-        self.assertEqual(hud_style.hud_line_width(14, 6), 1.5)      # never below 1.5 px
-        self.assertEqual(hud_style.hud_line_width(60, 6), 3.0)      # never above 3 px
-        self.assertAlmostEqual(hud_style.hud_line_width(30, 6), 2.0 * 30 / 39)
+        self.assertEqual(hud_style.hud_line_width(14, 6), 2.5)      # never below 2.5 px
+        self.assertEqual(hud_style.hud_line_width(60, 6), 4.5)      # never above 4.5 px
+        self.assertAlmostEqual(hud_style.hud_line_width(30, 6), 2.5)   # 3 px * 30/39 = 2.3, floored at 2.5
 
     def test_arrow_width_scales_gently(self):
         self.assertEqual(hud_style.hud_arrow_width(219), 2.0)
@@ -66,9 +66,9 @@ class ChevronTests(unittest.TestCase):
         s = arrow_scene.build((0.3, 0.1, 0.9), 50, 50, 200, arrow_scene.View(0, 18, style="chevron"))
         self.assertTrue(s.hud)
         self.assertEqual(s.outline[0], s.outline[-1])
-        self.assertEqual(len(s.outline), 7)
+        self.assertGreaterEqual(len(s.outline), 4)
         self.assertEqual(len(s.echo), 5)
-        self.assertEqual(s.faces, [])
+        self.assertGreater(len(s.faces), 4, "the 3D chevron has solid faces")
 
     def test_chevron_points_where_the_flat_arrow_points(self):
         for d in ((0, 0, 1), (1, 0, 0), (0, -1, 0), (-0.4, 0.3, -0.8)):
@@ -97,10 +97,27 @@ class ModernOverlayHudTests(unittest.TestCase):
         self.assertTrue(ids <= set(mo.IDS), "every id can be cleared")
 
     def test_chevron_adds_its_echo_line(self):
-        scene = mo.scene_payloads(view=(0, 0, 1), width=1280, height=960, arrow_at=(0.5, 0.5),
+        # climbing: the wing face is seen well enough for the echo (straight ahead it is edge-on and the echo is left out)
+        scene = mo.scene_payloads(view=(0, 0.6, 0.8), width=1280, height=960, arrow_at=(0.5, 0.5),
                                   arrow_view=arrow_scene.View(0, 18, style="chevron"))
         self.assertEqual(set(scene), {mo.ID_PREFIX + "arrow", mo.ID_PREFIX + "arrow-echo"})
 
+    def test_chevron_keeps_its_body_from_every_direction(self):
+        # Straight ahead, sideways and away: the solid 3D chevron's silhouette never collapses into a sliver.
+        for d in ((0, 0, 1), (0, 0.2, 1), (0, -0.2, 1), (1, 0, 0), (-1, 0, 0), (0, 0, -1), (0, 1, 0), (0, -1, 0)):
+            s = arrow_scene.build(d, 0, 0, 219, arrow_scene.View(0, 18, style="chevron"))
+            self.assertTrue(s.faces, d)
+            pts = [p for f in s.faces for p in f.points]
+            width = arrow_scene._min_width(arrow_scene._hull(pts))
+            self.assertGreaterEqual(width, 0.30 * 0.52 * 219, d)
+            shades = [f.shade for f in s.faces]
+            self.assertGreaterEqual(min(shades), 0.6, d)
+
+    def test_chevron_echo_only_while_the_wing_face_shows(self):
+        ahead = arrow_scene.build((0, 0, 1), 0, 0, 219, arrow_scene.View(0, 18, style="chevron"))
+        climb = arrow_scene.build((0, 0.6, 0.8), 0, 0, 219, arrow_scene.View(0, 18, style="chevron"))
+        self.assertEqual(ahead.echo, [])
+        self.assertEqual(len(climb.echo), 5)
     def test_classic_is_still_available(self):
         scene = mo.scene_payloads(prograde=(0.5, 0.5), retrograde=(0.2, 0.3), width=1280, height=960, marker_style="classic")
         self.assertEqual(set(scene), {mo.ID_PREFIX + n for n in ("pro-ring", "retro-ring", "retro-slash")})
