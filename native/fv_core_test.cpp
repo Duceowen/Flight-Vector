@@ -950,6 +950,115 @@ void spinDropoutTests() {
 }  // namespace
 
 
+
+void dualCameraTests() {
+    // 0.2.1-test: a second copy of the camera. Live 2026-12-31 the copy arrived about once a frame beside the ship's camera.
+    // Model: 120 fps, ship at 430 m/s along +z. The copy is a fixed 40 m to the side, moving with the ship.
+    const float v = 430.0f;
+    const double dt = 1.0 / 120.0;
+    auto shipAt = [&](double t, float out[3]) { out[0] = 0.0f; out[1] = 0.0f; out[2] = v * static_cast<float>(t); };
+    auto copyAt = [&](double t, float out[3]) { out[0] = 40.0f; out[1] = 0.0f; out[2] = v * static_cast<float>(t); };
+
+    // 1. Alternating ship / copy after the lock was lost for 0.5 s. The ship's camera must be re-acquired within a few frames.
+    {
+        fv::EyeTrack tr;
+        const float vel[3] = {0.0f, 0.0f, v};
+        double t = 0.0;
+        for (int i = 0; i < 60; ++i, t += dt) { float e[3]; shipAt(t, e); tr.propose(e, t, vel, 1.47f); tr.commit(); }
+        t += 0.5;   // gap: nothing accepted
+        int reacquiredAt = -1, wrong = 0;
+        for (int i = 0; i < 40; ++i) {
+            float e[3];
+            const bool copy = (i % 2) == 1;
+            if (copy) copyAt(t, e); else shipAt(t, e);
+            const fv::EyeTrack::Result r = tr.propose(e, t, vel, copy ? 1.51f : 1.47f);
+            if (r != fv::EyeTrack::Reject) {
+                tr.commit();
+                if (copy) ++wrong;
+                else if (reacquiredAt < 0) reacquiredAt = i;
+            }
+            t += dt / 2.0;   // two submissions a frame
+        }
+        check(reacquiredAt >= 0 && reacquiredAt <= 12, "alternating ship and copy after a gap: the ship's camera is re-acquired within about 6 frames");
+        check(wrong == 0, "alternating ship and copy after a gap: the copy never becomes the lock");
+        std::printf("dual: alternating reacquired at sample %d, copy taken %d times\n", reacquiredAt, wrong);
+    }
+
+    // 2. The copy interleaved during steady flight must not knock the lock out.
+    {
+        fv::EyeTrack tr;
+        const float vel[3] = {0.0f, 0.0f, v};
+        double t = 0.0;
+        int lost = 0, copyTaken = 0, shipAccepted = 0;
+        for (int i = 0; i < 240; ++i) {
+            float e[3];
+            shipAt(t, e);
+            fv::EyeTrack::Result r = tr.propose(e, t, vel, 1.47f);
+            if (r == fv::EyeTrack::Accept) { tr.commit(); ++shipAccepted; } else ++lost;
+            if (i >= 60) {
+                copyAt(t + dt / 2.0, e);
+                r = tr.propose(e, t + dt / 2.0, vel, 1.51f);
+                if (r != fv::EyeTrack::Reject) { tr.commit(); ++copyTaken; }
+            }
+            t += dt;
+        }
+        check(lost == 0 && shipAccepted == 240, "steady flight with the copy interleaved: every ship sample stays accepted");
+        check(copyTaken == 0, "steady flight with the copy interleaved: the copy is rejected, not taken");
+        check(std::fabs(tr.last[0]) < 0.1f, "steady flight with the copy interleaved: the followed eye stays on the ship");
+    }
+
+    // 3. A real origin shift: the world origin moves, the eye jumps by kilometres but keeps its velocity. Still recognised.
+    {
+        fv::EyeTrack tr;
+        const float vel[3] = {0.0f, 0.0f, v};
+        double t = 0.0;
+        for (int i = 0; i < 60; ++i, t += dt) { float e[3]; shipAt(t, e); tr.propose(e, t, vel, 1.47f); tr.commit(); }
+        int shiftAt = -1;
+        for (int i = 0; i < 12; ++i, t += dt) {
+            float e[3]; shipAt(t, e); e[2] -= 5000.0f; e[0] += 300.0f;
+            const fv::EyeTrack::Result r = tr.propose(e, t, vel, 1.47f);
+            if (r == fv::EyeTrack::Shift) { shiftAt = i; tr.commit(); break; }
+            if (r != fv::EyeTrack::Reject) tr.commit();
+        }
+        check(shiftAt >= 0 && shiftAt <= 4, "a real origin shift is still recognised within a few frames");
+        std::printf("dual: origin shift recognised at sample %d\n", shiftAt);
+    }
+
+    // 4. A real teleport to a new moving camera, no velocity known: re-acquired on the fifth agreeing sample, as before.
+    {
+        fv::EyeTrack tr;
+        double t = 0.0;
+        for (int i = 0; i < 60; ++i, t += dt) { float e[3]; shipAt(t, e); tr.propose(e, t, nullptr, 1.47f); tr.commit(); }
+        t += 0.3;
+        int at = -1;
+        for (int i = 0; i < 10; ++i, t += dt) {
+            const float e[3] = {900.0f, 50.0f, 200.0f + v * static_cast<float>(i) * static_cast<float>(dt)};
+            const fv::EyeTrack::Result r = tr.propose(e, t, nullptr, 1.47f);
+            if (r == fv::EyeTrack::Reanchor) { at = i; tr.commit(); break; }
+        }
+        check(at == 4, "a real teleport is re-acquired on its fifth agreeing sample");
+    }
+
+    // 5. Two candidates a few centimetres apart (well inside one camera's own step) are one cluster, not two.
+    {
+        fv::EyeTrack tr;
+        const float vel[3] = {0.0f, 0.0f, v};
+        double t = 0.0;
+        for (int i = 0; i < 60; ++i, t += dt) { float e[3]; shipAt(t, e); tr.propose(e, t, vel, 1.47f); tr.commit(); }
+        t += 0.4;
+        int at = -1;
+        for (int i = 0; i < 12; ++i) {
+            float e[3]; shipAt(t, e);
+            if (i % 2) e[0] += 0.065f;   // a copy 6.5 cm to the side
+            const fv::EyeTrack::Result r = tr.propose(e, t, vel, 1.47f);
+            if (r != fv::EyeTrack::Reject && at < 0) at = i;
+            if (r != fv::EyeTrack::Reject) tr.commit();
+            t += dt / 2.0;
+        }
+        check(at >= 0 && at <= 8, "samples a few centimetres apart count as one camera and re-acquire promptly");
+    }
+}
+
 int main() {
     cameraTests();
     nearestTests();
@@ -973,6 +1082,7 @@ int main() {
     clipRowsTests();
     followTests();
     cameraPickTests();
+    dualCameraTests();
     std::printf("fv_core_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
