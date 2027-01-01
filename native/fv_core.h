@@ -1460,6 +1460,16 @@ struct CenterFit {
     }
 };
 
+// Whether a newly fitted turning-centre offset may replace the one in use. While the eye is nearly still, a large change
+// is not the ship: head-look turns the camera without moving the eye, and the fit then reads the offset as about zero
+// (flight 2026-12-31 22:40:07 PT, eye fixed, view turned 66 deg, offset went from (-4.19, 0.77, -2.67) m to 0). Once the
+// ship creeps and turns, that offset jumps again (11 m at 22:40:32), and each jump moves the tracked centre by metres.
+// The jump is published as speed well above the deadzone, with a direction that swings by 100 degrees a second.
+inline bool centreOffsetJumpAllowed(float eyeSpeed, double jumpMetres) {
+    if (!(jumpMetres > 0.75)) return true;
+    return eyeSpeed >= 15.0f;
+}
+
 // ---- the shared frame (Flight Vector's EIV1 contract, shared/vector_telemetry.h; the EDMC plugin's telemetry.py reads it) -----------
 
 constexpr uint32_t kMagic = 0x31495645u;   // 'EIV1'

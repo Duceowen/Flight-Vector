@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.2-test (2026-12-31)
+
+- While the eye is nearly still (under 15 m/s), a turning-centre offset change larger than 0.75 m is refused. Head-look and a slow creep were replacing the learned offset, and each replacement moved the tracked centre by metres. That jump was published as a speed above the deadzone, with a direction that swung around.
+- If the offset does change while the eye is moving faster, the stored centre positions are shifted by the same amount, so the change itself is not read as velocity.
+
 ## 0.2.1-test (2026-12-31)
 
 - Re-acquiring the camera keeps up to four candidate runs, so a second copy of the camera interleaved with the ship's no longer restarts the five-sample run. A run is taken once it has five agreeing samples, preferring the run that continues the last good position and velocity, or the view scale used before the gap.

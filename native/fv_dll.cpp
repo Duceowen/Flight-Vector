@@ -77,7 +77,7 @@ void logLine(const char* fmt, ...) {
 }
 
 #ifndef FV_VERSION
-#define FV_VERSION "0.2.1-test"
+#define FV_VERSION "0.2.2-test"
 #endif
 
 // Keep the newest `keep` files matching pattern in dir (by name: they start with a timestamp), delete the rest.
@@ -412,6 +412,11 @@ double g_prevEyeAt = 0;
 bool g_havePrevEye = false;
 fv::OffsetChooser g_offset;
 fv::CenterFit g_center;
+// Recent eye positions, to know whether the eye itself is nearly still when the turning-centre offset changes.
+float g_paceEye[32][3] = {};
+double g_paceAt[32] = {};
+int g_paceHead = 0, g_paceCount = 0;
+uint64_t g_centreHeld = 0;            // large offset changes refused because the eye was nearly still
 fv::CameraInShip g_cis;               // the camera's learned place in the ship: picks the ship's group (fv::pickShipByCamera)
 double g_cisMissSince = 0;
 uint64_t g_predictedFrames = 0;
@@ -952,8 +957,49 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
         cameraQuat(c, cq);
         fv::packQuat(cq, fitQ);
     }
+    g_paceEye[g_paceHead][0] = c.eye[0]; g_paceEye[g_paceHead][1] = c.eye[1]; g_paceEye[g_paceHead][2] = c.eye[2];
+    g_paceAt[g_paceHead] = now;
+    g_paceHead = (g_paceHead + 1) % 32;
+    if (g_paceCount < 32) ++g_paceCount;
+    float eyePace = stepSpeed;
+    {
+        int oldest = -1;
+        for (int k = 1; k <= g_paceCount; ++k) {
+            const int i = (g_paceHead + 32 - k) % 32;
+            if (now - g_paceAt[i] > 0.45) break;
+            oldest = i;
+        }
+        if (oldest >= 0) {
+            const int newest = (g_paceHead + 31) % 32;
+            const double dt = g_paceAt[newest] - g_paceAt[oldest];
+            if (dt > 0.08) eyePace = fv::distance(g_paceEye[newest], g_paceEye[oldest]) / static_cast<float>(dt);
+        }
+    }
+    const bool hadCentre = g_center.haveR;
+    const double oldR[3] = {g_center.r[0], g_center.r[1], g_center.r[2]};
+    const bool oldLocked = g_center.locked;
+    const int oldGood = g_center.goodFits;
     g_center.add(now, c.eye, fitQ);
     g_center.fit();
+    if (hadCentre && g_center.haveR) {
+        const double dr[3] = {g_center.r[0] - oldR[0], g_center.r[1] - oldR[1], g_center.r[2] - oldR[2]};
+        const double jump = std::sqrt(dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]);
+        if (!fv::centreOffsetJumpAllowed(eyePace, jump)) {
+            for (int i = 0; i < 3; ++i) g_center.r[i] = oldR[i];
+            g_center.locked = oldLocked;
+            g_center.goodFits = oldGood;
+            ++g_centreHeld;
+        } else if (jump > 0.75 && g_cfg.useCentre) {
+            // The offset changed while the eye was moving. Re-express the stored centres with the new offset so the
+            // change itself is not a velocity step. centre_new - centre_old = -R (r_new - r_old).
+            float qq[4], delta[3], rr[3] = {static_cast<float>(dr[0]), static_cast<float>(dr[1]), static_cast<float>(dr[2])};
+            fv::unpackQuat(fitQ, qq);
+            fv::turn(qq, rr, delta);
+            const float by[3] = {-delta[0], -delta[1], -delta[2]};
+            g_velocity.shift(by);
+            g_dirFilter.reset();
+        }
+    }
     if (g_cfg.useCentre) g_center.center(c.eye, fitQ, track);
     else g_offset.reset();
     g_velocity.add(track, now);

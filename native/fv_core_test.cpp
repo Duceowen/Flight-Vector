@@ -951,6 +951,21 @@ void spinDropoutTests() {
 
 
 
+
+void centreOffsetTests() {
+    // Small refinements are always kept.
+    check(fv::centreOffsetJumpAllowed(0.0f, 0.4), "a small centre-offset change is kept while stopped");
+    check(fv::centreOffsetJumpAllowed(2.0f, 0.75), "a change of 0.75 m is not treated as a jump");
+    // 22:40:07 PT: eye fixed, offset fell from about 5 m to 0.
+    check(!fv::centreOffsetJumpAllowed(0.0f, 5.0), "a 5 m offset change is refused while the eye is stopped");
+    // 22:40:32 PT: eye creeping at a few m/s, offset jumped to 11 m.
+    check(!fv::centreOffsetJumpAllowed(5.0f, 11.1), "an 11 m offset jump is refused while the eye creeps");
+    check(!fv::centreOffsetJumpAllowed(14.9f, 3.0), "a large offset change is refused just under 15 m/s");
+    // Moving fast enough that the fit is about the ship's travel, not head-look.
+    check(fv::centreOffsetJumpAllowed(15.0f, 3.0), "a large offset change is allowed at 15 m/s");
+    check(fv::centreOffsetJumpAllowed(400.0f, 8.0), "a large offset change is allowed in fast flight");
+}
+
 void dualCameraTests() {
     // 0.2.1-test: a second copy of the camera. Live 2026-12-31 the copy arrived about once a frame beside the ship's camera.
     // Model: 120 fps, ship at 430 m/s along +z. The copy is a fixed 40 m to the side, moving with the ship.
@@ -1082,6 +1097,7 @@ int main() {
     clipRowsTests();
     followTests();
     cameraPickTests();
+    centreOffsetTests();
     dualCameraTests();
     std::printf("fv_core_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
