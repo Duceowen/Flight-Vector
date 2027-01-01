@@ -541,14 +541,36 @@ struct EyeTrack {
     int moves = 0;                 // distinct eyes in the run after its first (a frame's own eye comes several times)
     float shiftBy[3] = {0, 0, 0};  // after Shift: how far the origin moved
 
-    // `velocity` (m/s): the ship's as measured so far, or null when unknown.
-    Result propose(const float eye[3], double now, const float* velocity = nullptr) {
+    // Why the last propose() said Reject, for the periodic log (0.2.1-test).
+    enum Why { WhyNone = 0, WhyBadTime = 1, WhyRunStart = 2, WhyRunGrow = 3, WhyShiftWait = 4, WhyStationary = 5, WhyNotPreferred = 6 };
+    Why lastWhy = WhyNone;
+    uint64_t why[7] = {};
+    // Several candidate runs instead of one (0.2.1-test). Live 2026-12-31 21:08-21:15 PT a second copy of the camera was read
+    // every frame; while the lock was lost, its samples alternated with the ship's, and each one restarted the single run, so the
+    // five agreeing samples a re-acquire needs never came. Each candidate view now keeps its own run.
+    static constexpr int kClusters = 4;
+    struct Cluster {
+        bool used = false;
+        float eye[3] = {0, 0, 0};       // its latest eye
+        float origin[3] = {0, 0, 0};    // its first eye
+        double at = 0, originAt = 0;
+        int run = 0;                    // samples in the run
+        int moves = 0;                  // distinct eyes after the first
+        float fy = 0;                   // its view scale, when known
+    };
+    Cluster clusters[kClusters];
+    float lastFy = 0;                   // view scale of the camera we follow, when known
+    void clearClusters() { for (Cluster& k : clusters) k = Cluster{}; }
+
+    // velocity (m/s): the ship's as measured so far, or null when unknown. fy: this sample's view scale, 0 if unknown.
+    Result propose(const float eye[3], double now, const float* velocity = nullptr, float fy = 0.0f) {
         pending = Reject;
+        lastWhy = WhyNone;
         if (!finite3(eye)) return Reject;
         for (int i = 0; i < 3; ++i) pendingEye[i] = eye[i];
         pendingNow = now;
-        if (!have) { pending = Accept; return Accept; }
-        if (!(now > lastAt)) return Reject;
+        if (!have) { pending = Accept; if (fy > 0.0f) lastFy = fy; return Accept; }
+        if (!(now > lastAt)) return reject(WhyBadTime);
         // Only the last 20 ms of motion can be "the same camera" in one step. A longer gap makes the limit huge and a
         // fixed view-to-view offset starts to look like flight (flight 2026-12-13: a second of silence, then one jump
         // that threw the speed fit off). Past that, a run of samples that agree with each other is taken instead.
@@ -556,53 +578,100 @@ struct EyeTrack {
         const float limit = std::max(2.0f, kMaxSpeed * static_cast<float>(elapsed < 0.02 ? elapsed : 0.02));
         if (distance(eye, last) <= limit) {
             trackSpeed = elapsed > 1e-4 ? static_cast<float>(distance(eye, last) / elapsed) : 0.0f;
-            run = 0;
+            clearClusters();           // the lock held: candidate runs gathered meanwhile were outliers
+            if (fy > 0.0f) lastFy = fy;
             pending = Accept;
             return Accept;
         }
-        const double runDt = now - runAt;
-        if (run > 0 && runDt > 0.0 && runDt < 0.25 &&
-            distance(eye, runEye) <= std::max(2.0f, kMaxSpeed * static_cast<float>(runDt < 0.02 ? runDt : 0.02))) {
-            const bool moved = distance(eye, runEye) > 0.0f;
-            for (int i = 0; i < 3; ++i) runEye[i] = eye[i];
-            runAt = now;
-            ++run;
-            const float speed = velocity && finite3(velocity) ? std::sqrt(dot3(velocity, velocity)) : 0.0f;
-            if (speed > 20.0f) {
-                if (moved && ++moves >= 2 && now > runOriginAt) {
-                    float off[3];
-                    for (int i = 0; i < 3; ++i) off[i] = static_cast<float>((eye[i] - runOrigin[i]) / (now - runOriginAt)) - velocity[i];
-                    if (std::sqrt(dot3(off, off)) < std::max(15.0f, 0.3f * speed)) {
-                        for (int i = 0; i < 3; ++i) shiftBy[i] = eye[i] - last[i] - static_cast<float>(velocity[i] * elapsed);
-                        pending = Shift;
-                        return Shift;
-                    }
-                }
-                if (moves < 4) return Reject;                  // a few more frames to show whether it is the same flight
-            }
-            if (run >= kSwitchAfter) {
-                // A view that sits still is not the ship we were just flying (flight 2026-12-13: switching onto one
-                // published speed 0 and the plugin's deadzone hid the indicator for a fraction of a second).
-                const double span = now - runOriginAt;
-                const float runSpeed = span > 1e-3 ? distance(eye, runOrigin) / static_cast<float>(span) : 0.0f;
-                if (trackSpeed > 40.0f && runSpeed < 15.0f) return Reject;
-                pending = Reanchor;
-                return Reanchor;
-            }
-            return Reject;
+        // Not continuous with the eye we follow. Continue the candidate run this sample agrees with, if any.
+        Cluster* hit = nullptr;
+        float nearest = 0;
+        for (Cluster& k : clusters) {
+            if (!k.used) continue;
+            const double dt = now - k.at;
+            if (!(dt > 0.0 && dt < 0.25)) continue;
+            const float d = distance(eye, k.eye);
+            if (d <= std::max(2.0f, kMaxSpeed * static_cast<float>(dt < 0.02 ? dt : 0.02)) && (!hit || d < nearest)) { hit = &k; nearest = d; }
         }
-        for (int i = 0; i < 3; ++i) { runEye[i] = eye[i]; runOrigin[i] = eye[i]; }
-        runAt = runOriginAt = now;
-        run = 1;
-        moves = 0;
-        return Reject;
+        if (!hit) {
+            for (Cluster& k : clusters) if (!k.used) { hit = &k; break; }
+            if (!hit) {                                  // all busy: reuse the one quiet longest
+                hit = &clusters[0];
+                for (Cluster& k : clusters) if (k.at < hit->at) hit = &k;
+            }
+            *hit = Cluster{};
+            hit->used = true;
+            for (int i = 0; i < 3; ++i) { hit->eye[i] = eye[i]; hit->origin[i] = eye[i]; }
+            hit->at = hit->originAt = now;
+            hit->run = 1;
+            hit->fy = fy;
+            return reject(WhyRunStart);
+        }
+        const bool moved = distance(eye, hit->eye) > 0.0f;
+        for (int i = 0; i < 3; ++i) hit->eye[i] = eye[i];
+        hit->at = now;
+        ++hit->run;
+        if (fy > 0.0f) hit->fy = fy;
+        const float speed = velocity && finite3(velocity) ? std::sqrt(dot3(velocity, velocity)) : 0.0f;
+        if (speed > 20.0f) {
+            if (moved && ++hit->moves >= 2 && now > hit->originAt) {
+                float off[3];
+                for (int i = 0; i < 3; ++i) off[i] = static_cast<float>((eye[i] - hit->origin[i]) / (now - hit->originAt)) - velocity[i];
+                // While the followed camera is still arriving (accepted within 18 ms), a second copy that moves like the ship
+                // must not move the origin: reject it as an outlier and keep the lock.
+                if (elapsed >= 0.018 && std::sqrt(dot3(off, off)) < std::max(15.0f, 0.3f * speed)) {
+                    for (int i = 0; i < 3; ++i) shiftBy[i] = eye[i] - last[i] - static_cast<float>(velocity[i] * elapsed);
+                    pending = Shift;
+                    return Shift;
+                }
+            }
+            if (hit->moves < 4) return reject(WhyShiftWait);   // a few more frames to show whether it is the same flight
+        }
+        if (hit->run >= kSwitchAfter) {
+            // A view that sits still is not the ship we were just flying (flight 2026-12-13: switching onto one
+            // published speed 0 and the plugin's deadzone hid the indicator for a fraction of a second).
+            const double span = now - hit->originAt;
+            const float runSpeed = span > 1e-3 ? distance(eye, hit->origin) / static_cast<float>(span) : 0.0f;
+            if (trackSpeed > 40.0f && runSpeed < 15.0f) return reject(WhyStationary);
+            if (elapsed < 0.018) return reject(WhyRunGrow);   // steady tracking: an interleaved other view is an outlier, not a new lock
+            // Another candidate run that is also ready and fits the flight before the gap better wins: the one that continues
+            // the last good position at the last good velocity, or, failing that, the one drawn with the same view scale.
+            if (betterCluster(*hit, now, elapsed, velocity)) return reject(WhyNotPreferred);
+            pending = Reanchor;
+            return Reanchor;
+        }
+        return reject(WhyRunGrow);
+    }
+    Result reject(Why w) { lastWhy = w; ++why[w]; return Reject; }
+    // Is another ready candidate run a better continuation of the flight than c?
+    bool betterCluster(const Cluster& c, double now, double elapsed, const float* velocity) const {
+        const bool haveV = velocity && finite3(velocity);
+        float pred[3];
+        for (int i = 0; i < 3; ++i) pred[i] = last[i] + (haveV ? static_cast<float>(velocity[i] * elapsed) : 0.0f);
+        auto ready = [&](const Cluster& k) {
+            if (!k.used || k.run < kSwitchAfter || !(now - k.at < 0.25)) return false;
+            const double span = now - k.originAt;
+            const float rs = span > 1e-3 ? distance(k.eye, k.origin) / static_cast<float>(span) : 0.0f;
+            return !(trackSpeed > 40.0f && rs < 15.0f);
+        };
+        auto fit = [&](const Cluster& k) {          // smaller is better
+            float score = (haveV || elapsed < 1.0) ? distance(k.eye, pred) : 0.0f;
+            if (lastFy > 0.0f && k.fy > 0.0f && std::fabs(k.fy / lastFy - 1.0f) > 0.015f) score += 1000.0f;
+            return score;
+        };
+        const float mine = fit(c);
+        for (const Cluster& k : clusters) {
+            if (&k == &c || !ready(k)) continue;
+            if (fit(k) + 1.0f < mine) return true;
+        }
+        return false;
     }
     void commit() {
         if (pending == Reject) return;
         for (int i = 0; i < 3; ++i) last[i] = pendingEye[i];
         lastAt = pendingNow;
         have = true;
-        run = 0;
+        clearClusters();
         if (pending == Reanchor) ++switches;
         if (pending == Shift) ++shifts;
         pending = Reject;

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1-test (2026-12-31)
+
+- Re-acquiring the camera keeps up to four candidate runs, so a second copy of the camera interleaved with the ship's no longer restarts the five-sample run. A run is taken once it has five agreeing samples, preferring the run that continues the last good position and velocity, or the view scale used before the gap.
+- While the followed camera is still arriving, an interleaved copy is rejected as an outlier and does not reset the lock.
+- The periodic native log now counts camera rejections by reason (unreadable, aspect/FOV, narrower cockpit pass, other buffer, eye jump/re-acquire run, origin-shift wait, stationary view, other run preferred, bad time, orientation, less-travelled view) and identical rows dropped.
+- Samples a few centimetres apart already fall inside one camera's continuity limit, so they share a run.
+
 ## 0.2.0 (2026-12-31)
 
 - Fixes for the indicator dropping out in turns and spins.

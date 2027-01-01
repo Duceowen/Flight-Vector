@@ -77,7 +77,7 @@ void logLine(const char* fmt, ...) {
 }
 
 #ifndef FV_VERSION
-#define FV_VERSION "0.2.0"
+#define FV_VERSION "0.2.1-test"
 #endif
 
 // Keep the newest `keep` files matching pattern in dir (by name: they start with a timestamp), delete the rest.
@@ -450,6 +450,18 @@ fv::TravelViews g_views;
 double g_widestKeep = 2.0;             // seconds the widest view shape seen rules out narrower ones (the D3D12 reader sets it shorter)
 fv::OrientLock g_orientLock;
 uint64_t g_otherNear = 0, g_sameFrame = 0;
+// Per-reason rejection counts for the periodic log (0.2.1-test), so a dropout says which check dropped the samples.
+uint64_t g_rejRead = 0;        // rows unreadable or not a camera
+uint64_t g_rejAspect = 0;      // not the window's aspect / field of view
+uint64_t g_rejNarrow = 0;      // narrower cockpit pass
+uint64_t g_rejBuffer = 0;      // another buffer's camera moved more
+uint64_t g_rejEye = 0;         // eye not continuous with the followed camera and no candidate run ready yet
+uint64_t g_rejShiftWait = 0;   // candidate run waiting to see whether it is an origin shift
+uint64_t g_rejStationary = 0;  // candidate run sits still while the ship was moving
+uint64_t g_rejPreferred = 0;   // another ready candidate run continues the flight better
+uint64_t g_rejBadTime = 0;     // sample not newer than the last accepted one
+uint64_t g_rejOrient = 0;      // orientation lock refused it
+uint64_t g_rejTravel = 0;      // a view that travels less than another
 uint64_t g_keepalives = 0;
 double g_longestSilence = 0;           // between two published camera frames, since the last report
 
@@ -614,6 +626,15 @@ void report(double now) {
         g_fovRejected = g_fovUnknown = 0;
         for (FyBin& b : g_fyBins) b = FyBin{};
     }
+    logLine("  camera rejections by reason: unreadable=%llu aspect/FOV=%llu narrower cockpit pass=%llu other buffer=%llu "
+            "eye jump/re-acquire run=%llu origin-shift wait=%llu stationary view=%llu other run preferred=%llu bad time=%llu "
+            "orientation=%llu less-travelled view=%llu; identical rows dropped=%llu",
+            static_cast<unsigned long long>(g_rejRead), static_cast<unsigned long long>(g_rejAspect), static_cast<unsigned long long>(g_rejNarrow),
+            static_cast<unsigned long long>(g_rejBuffer), static_cast<unsigned long long>(g_rejEye), static_cast<unsigned long long>(g_rejShiftWait),
+            static_cast<unsigned long long>(g_rejStationary), static_cast<unsigned long long>(g_rejPreferred), static_cast<unsigned long long>(g_rejBadTime),
+            static_cast<unsigned long long>(g_rejOrient), static_cast<unsigned long long>(g_rejTravel), static_cast<unsigned long long>(g_dupes));
+    g_rejRead = g_rejAspect = g_rejNarrow = g_rejBuffer = g_rejEye = g_rejShiftWait = 0;
+    g_rejStationary = g_rejPreferred = g_rejBadTime = g_rejOrient = g_rejTravel = 0;
     g_otherNear = g_sameFrame = 0;
     g_offset.picks[0] = g_offset.picks[1] = 0;
     logLine("  camera's place in the ship: %s fwd=(%.3f,%.3f,%.3f) up=(%.3f,%.3f,%.3f)", g_cis.have ? "learned" : "not yet",
@@ -656,8 +677,9 @@ void logAxis(const char* name, float x, float y, float z) { logLine("  %s=(%.4f,
 bool readSceneCamera(const uint8_t* base, size_t available, float aspect, fv::Camera& c) {
     if (g_cfg.clipRows) {
         float r6[6][4];
-        if (available < fv::kClipEndBytes || !safeCopy(r6, base + fv::kClipFirstRow * 16, sizeof(r6))) return false;
+        if (available < fv::kClipEndBytes || !safeCopy(r6, base + fv::kClipFirstRow * 16, sizeof(r6))) { ++g_rejRead; return false; }
         if (!fv::readCamera(r6, c)) {
+            ++g_rejRead;
             if (aspect > 0.0f) ++g_sceneRejected;          // (the pre-check outside the lock only touches the atomic counters)
             g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -665,7 +687,7 @@ bool readSceneCamera(const uint8_t* base, size_t available, float aspect, fv::Ca
         g_counters[cRowsGood].fetch_add(1, std::memory_order_relaxed);
         if (aspect > 0.0f) {
             noteFyScale(c.fy);
-            if (!(std::fabs(c.aspect() / aspect - 1.0f) < 0.03f)) { ++g_fovRejected; return false; }
+            if (!(std::fabs(c.aspect() / aspect - 1.0f) < 0.03f)) { ++g_fovRejected; ++g_rejAspect; return false; }
             // The cockpit pass draws the same camera again with x and y scaled about 1.23 (ED-UP's notes): same eye, same axes, a
             // narrower view. Keep the widest scale seen in the last 2 s (the world camera's), so the markers do not jump between two.
             static float widest = 0.0f;
@@ -673,13 +695,14 @@ bool readSceneCamera(const uint8_t* base, size_t available, float aspect, fv::Ca
             const double now = nowSeconds();
             if (widest == 0.0f || now - widestAt > g_widestKeep || c.fy < widest * 0.98f) { widest = c.fy; widestAt = now; }
             else if (c.fy <= widest * 1.02f) widestAt = now;
-            if (c.fy > widest * 1.1f) { ++g_fovUnknown; return false; }
+            if (c.fy > widest * 1.1f) { ++g_fovUnknown; ++g_rejNarrow; return false; }
         }
         return true;
     }
     float v[fv::kViewRows][4];
-    if (available < fv::kViewEndBytes || !safeCopy(v, base + fv::kViewFirstRow * 16, sizeof(v))) return false;
+    if (available < fv::kViewEndBytes || !safeCopy(v, base + fv::kViewFirstRow * 16, sizeof(v))) { ++g_rejRead; return false; }
     if (!fv::readCameraView(v, aspect > 0.0f ? aspect : 1.0f, c, g_expectFy)) {
+        ++g_rejRead;
         if (aspect > 0.0f) ++g_sceneRejected;
         g_counters[cRowsBad].fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -687,7 +710,7 @@ bool readSceneCamera(const uint8_t* base, size_t available, float aspect, fv::Ca
     g_counters[cRowsGood].fetch_add(1, std::memory_order_relaxed);
     if (aspect > 0.0f) {
         noteFyScale(c.sampleFy);
-        if (g_expectFy > 0.0f && c.sampleFy > 0.0f && std::fabs(c.sampleFy / g_expectFy - 1.0f) > 0.05f) { ++g_fovRejected; return false; }
+        if (g_expectFy > 0.0f && c.sampleFy > 0.0f && std::fabs(c.sampleFy / g_expectFy - 1.0f) > 0.05f) { ++g_fovRejected; ++g_rejAspect; return false; }
         if (c.sampleFy == 0.0f) ++g_fovUnknown;
     }
     return true;
@@ -732,7 +755,7 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     CamCandidate* best = nullptr;
     for (CamCandidate& k : g_camCands)
         if (k.buffer && now - k.at < 1.0 && (!best || k.moved > best->moved)) best = &k;
-    if (best != cand) { ++g_otherNear; noteRejected(now); return; }
+    if (best != cand) { ++g_otherNear; ++g_rejBuffer; noteRejected(now); return; }
     // Two draws of one present frame can arrive a few ms apart with different rows (the trace of 2026-12-11 had pairs 3 ms
     // apart whose markers differed by half the screen while the ship's quaternion was identical). A real frame is at least
     // 8 ms at 120 fps, so anything closer is the same frame: keep the first, whatever its eye.
@@ -746,14 +769,25 @@ void noteSceneRows(const void* buffer, const uint8_t* base, size_t available) {
     bool reanchor = false;
     {
         const float* sailing = g_velHold.have && now - g_velHold.lastAt < 0.5 ? g_velHold.last : nullptr;
-        const fv::EyeTrack::Result eye = g_eyeTrack.propose(c.eye, now, sailing);
-        if (eye == fv::EyeTrack::Reject) { ++g_otherNear; noteRejected(now); return; }
+        const fv::EyeTrack::Result eye = g_eyeTrack.propose(c.eye, now, sailing, c.fy > 0.0f ? c.fy : c.sampleFy);
+        if (eye == fv::EyeTrack::Reject) {
+            ++g_otherNear;
+            switch (g_eyeTrack.lastWhy) {
+            case fv::EyeTrack::WhyBadTime: ++g_rejBadTime; break;
+            case fv::EyeTrack::WhyShiftWait: ++g_rejShiftWait; break;
+            case fv::EyeTrack::WhyStationary: ++g_rejStationary; break;
+            case fv::EyeTrack::WhyNotPreferred: ++g_rejPreferred; break;
+            default: ++g_rejEye; break;
+            }
+            noteRejected(now);
+            return;
+        }
         reanchor = eye == fv::EyeTrack::Reanchor;
         if (reanchor) { g_orientLock.take(c.forward, c.up, now); g_views.reset(); }
-        else if (!g_orientLock.accept(c.forward, c.up, now)) { ++g_otherNear; noteRejected(now); return; }
+        else if (!g_orientLock.accept(c.forward, c.up, now)) { ++g_otherNear; ++g_rejOrient; noteRejected(now); return; }
     }
     if (g_eyeTrack.pending == fv::EyeTrack::Shift) g_views.shift(g_eyeTrack.shiftBy);
-    if (!g_views.keep(c.eye, now) && !reanchor && g_lastPubAt > 0 && now - g_lastPubAt < 1.0) { ++g_otherNear; noteRejected(now); return; }
+    if (!g_views.keep(c.eye, now) && !reanchor && g_lastPubAt > 0 && now - g_lastPubAt < 1.0) { ++g_otherNear; ++g_rejTravel; noteRejected(now); return; }
     const bool shifted = g_eyeTrack.pending == fv::EyeTrack::Shift;
     g_eyeTrack.commit();
     if (shifted) {                                            // the same flight in new coordinates: everything measured goes with it
